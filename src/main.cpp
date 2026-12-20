@@ -27,6 +27,11 @@ namespace {
 enum {
     ID_REFRESH_ALL = wxID_HIGHEST + 100,
     ID_TOGGLE_THEME,
+    ID_THEME_NORDIC,
+    ID_THEME_ATELIER,
+    ID_THEME_SAGE,
+    ID_THEME_OBSIDIAN,
+    ID_THEME_PLUM,
     ID_VIEW_SYSINFO,
     ID_VIEW_PROCS,
     ID_VIEW_DISK,
@@ -35,12 +40,12 @@ enum {
     ID_HELP_LICENSE,
 };
 
-// Sidebar Navigation Pill Button (Standard Arrow Cursor, Theme-Aware)
+// MDL v1.0 Sidebar Navigation Pill Button (Anti-Aliased, Concentric 8px Radius, Tactile Press)
 class HigNavButton final : public wxPanel {
 public:
     HigNavButton(wxWindow *parent, const wxString &label, const wxString &glyph,
                  std::function<void()> on_click)
-        : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxSize(-1, 46), wxBORDER_NONE),
+        : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxSize(-1, 44), wxBORDER_NONE),
           m_label(label),
           m_glyph(glyph),
           m_on_click(std::move(on_click)) {
@@ -53,10 +58,18 @@ public:
         });
         Bind(wxEVT_LEAVE_WINDOW, [this](wxMouseEvent &) {
             m_hovered = false;
+            m_pressed = false;
             Refresh(false);
         });
         Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent &) {
-            if (m_on_click) {
+            m_pressed = true;
+            Refresh(false);
+        });
+        Bind(wxEVT_LEFT_UP, [this](wxMouseEvent &) {
+            const bool was_pressed = m_pressed;
+            m_pressed = false;
+            Refresh(false);
+            if (was_pressed && m_on_click) {
                 m_on_click();
             }
         });
@@ -84,39 +97,45 @@ private:
         dc.SetPen(*wxTRANSPARENT_PEN);
         dc.DrawRectangle(0, 0, sz.GetWidth(), sz.GetHeight());
 
-        if (auto *gc = wxGraphicsContext::Create(dc)) {
-            gc->SetAntialiasMode(wxANTIALIAS_DEFAULT);
-
-            if (m_active) {
-                gc->SetBrush(wxBrush(p.sidebar_active));
-                gc->SetPen(*wxTRANSPARENT_PEN);
-                gc->DrawRoundedRectangle(10.0, 2.0, sz.GetWidth() - 20.0, sz.GetHeight() - 4.0,
-                                         10.0);
-
-                // Crisp Light Blue active indicator bar
-                gc->SetBrush(wxBrush(p.accent_soft));
-                gc->DrawRoundedRectangle(12.0, 10.0, 4.0, sz.GetHeight() - 20.0, 2.0);
-            } else if (m_hovered) {
-                gc->SetBrush(wxBrush(p.sidebar_hover));
-                gc->SetPen(*wxTRANSPARENT_PEN);
-                gc->DrawRoundedRectangle(10.0, 2.0, sz.GetWidth() - 20.0, sz.GetHeight() - 4.0,
-                                         10.0);
-            }
-
-            wxFont glyph_font = theme::FontBody(12);
-            gc->SetFont(glyph_font, m_active ? p.accent_soft : p.text_muted);
-            double gw = 0.0, gh = 0.0;
-            gc->GetTextExtent(m_glyph, &gw, &gh);
-            gc->DrawText(m_glyph, 24.0, (sz.GetHeight() - gh) / 2.0);
-
-            wxFont label_font = m_active ? theme::FontSection(11) : theme::FontBody(11);
-            gc->SetFont(label_font, m_active ? p.text_on_navy : wxColour(203, 213, 225));
-            double lw = 0.0, lh = 0.0;
-            gc->GetTextExtent(m_label, &lw, &lh);
-            gc->DrawText(m_label, 48.0, (sz.GetHeight() - lh) / 2.0);
-
-            delete gc;
+        std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc));
+        if (!gc) {
+            return;
         }
+        gc->SetAntialiasMode(wxANTIALIAS_DEFAULT);
+
+        const double mx = static_cast<double>(FromDIP(12));
+        const double my = static_cast<double>(FromDIP(2));
+        const double press_dy = m_pressed ? 1.0 : 0.0;
+        const double pill_w = std::max(0.0, static_cast<double>(sz.GetWidth()) - 2.0 * mx);
+        const double pill_h = std::max(0.0, static_cast<double>(sz.GetHeight()) - 2.0 * my);
+        const double r = static_cast<double>(FromDIP(8));
+
+        if (m_active) {
+            gc->SetBrush(wxBrush(p.sidebar_active));
+            gc->SetPen(*wxTRANSPARENT_PEN);
+            gc->DrawRoundedRectangle(mx, my + press_dy, pill_w, pill_h, r);
+
+            // Crisp MDL accent indicator bar
+            gc->SetBrush(wxBrush(p.accent));
+            gc->DrawRoundedRectangle(mx + 2.0, my + 9.0 + press_dy, 3.0,
+                                     std::max(4.0, pill_h - 18.0), 1.5);
+        } else if (m_hovered || m_pressed) {
+            gc->SetBrush(wxBrush(p.sidebar_hover));
+            gc->SetPen(*wxTRANSPARENT_PEN);
+            gc->DrawRoundedRectangle(mx, my + press_dy, pill_w, pill_h, r);
+        }
+
+        wxFont glyph_font = theme::FontBody(11);
+        gc->SetFont(glyph_font, m_active ? p.accent : p.text_muted);
+        double gw = 0.0, gh = 0.0;
+        gc->GetTextExtent(m_glyph, &gw, &gh);
+        gc->DrawText(m_glyph, mx + FromDIP(12), (sz.GetHeight() - gh) * 0.5 + press_dy);
+
+        wxFont label_font = m_active ? theme::FontSection(10) : theme::FontBody(10);
+        gc->SetFont(label_font, m_active ? p.text_primary : p.text_secondary);
+        double lw = 0.0, lh = 0.0;
+        gc->GetTextExtent(m_label, &lw, &lh);
+        gc->DrawText(m_label, mx + FromDIP(36), (sz.GetHeight() - lh) * 0.5 + press_dy);
     }
 
     wxString m_label;
@@ -124,6 +143,40 @@ private:
     std::function<void()> m_on_click;
     bool m_active{false};
     bool m_hovered{false};
+    bool m_pressed{false};
+};
+
+// MDL v1.0 Rounded Surface Pill for Live Telemetry Footer
+class MdlFooterCard final : public wxPanel {
+public:
+    explicit MdlFooterCard(wxWindow *parent)
+        : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE) {
+        SetBackgroundStyle(wxBG_STYLE_PAINT);
+        Bind(wxEVT_PAINT, [this](wxPaintEvent &) {
+            wxAutoBufferedPaintDC dc(this);
+            const auto &p = theme::Current();
+            const wxSize sz = GetClientSize();
+            dc.SetBrush(wxBrush(p.sidebar_bg));
+            dc.SetPen(*wxTRANSPARENT_PEN);
+            dc.DrawRectangle(0, 0, sz.GetWidth(), sz.GetHeight());
+
+            std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc));
+            if (!gc) {
+                return;
+            }
+            gc->SetAntialiasMode(wxANTIALIAS_DEFAULT);
+            const double r = static_cast<double>(FromDIP(10));
+            const double w = std::max(0.0, static_cast<double>(sz.GetWidth()) - 1.0);
+            const double h = std::max(0.0, static_cast<double>(sz.GetHeight()) - 1.0);
+            gc->SetBrush(wxBrush(p.sidebar_footer));
+            gc->SetPen(wxPen(p.card_border, 1));
+            gc->DrawRoundedRectangle(0.5, 0.5, w, h, r);
+            if (p.is_dark && w > 2.0 * r) {
+                gc->SetPen(wxPen(wxColour(255, 255, 255, 18), 1));
+                gc->StrokeLine(r, 1.5, w - r, 1.5);
+            }
+        });
+    }
 };
 
 class SysMonFrame final : public wxFrame {
@@ -170,8 +223,17 @@ private:
         view_menu->Append(ID_VIEW_MISC, "&Miscellaneous Info\tCtrl+4");
         view_menu->Append(ID_VIEW_APPS, "&Installed Applications\tCtrl+5");
         view_menu->AppendSeparator();
-        view_menu->Append(ID_TOGGLE_THEME, "Toggle &Dark / Light Mode\tCtrl+T",
-                          "Switch between Dark Mode and Light Mode");
+        view_menu->Append(ID_TOGGLE_THEME, "Toggle &Dark / Light mode\tCtrl+T",
+                          "Switch between Dark and Light mode");
+
+        auto *palette_menu = new wxMenu();
+        palette_menu->AppendRadioItem(ID_THEME_NORDIC, "Nordic Slate");
+        palette_menu->AppendRadioItem(ID_THEME_ATELIER, "Warm Atelier");
+        palette_menu->AppendRadioItem(ID_THEME_SAGE, "Botanical Sage");
+        palette_menu->AppendRadioItem(ID_THEME_OBSIDIAN, "Obsidian && Amber");
+        palette_menu->AppendRadioItem(ID_THEME_PLUM, "Twilight Plum");
+        palette_menu->Check(ID_THEME_NORDIC, true);
+        view_menu->AppendSubMenu(palette_menu, "MDL &Palette");
 
         auto *help_menu = new wxMenu();
         help_menu->Append(wxID_ABOUT, "&About SysMon");
@@ -184,6 +246,16 @@ private:
 
         Bind(wxEVT_MENU, [this](wxCommandEvent &) { RefreshAll(); }, ID_REFRESH_ALL);
         Bind(wxEVT_MENU, [this](wxCommandEvent &) { ToggleTheme(); }, ID_TOGGLE_THEME);
+        Bind(wxEVT_MENU, [this](wxCommandEvent &) { SelectThemePalette(theme::ThemeId::NordicSlate); },
+             ID_THEME_NORDIC);
+        Bind(wxEVT_MENU, [this](wxCommandEvent &) { SelectThemePalette(theme::ThemeId::WarmAtelier); },
+             ID_THEME_ATELIER);
+        Bind(wxEVT_MENU, [this](wxCommandEvent &) { SelectThemePalette(theme::ThemeId::BotanicalSage); },
+             ID_THEME_SAGE);
+        Bind(wxEVT_MENU, [this](wxCommandEvent &) { SelectThemePalette(theme::ThemeId::ObsidianAmber); },
+             ID_THEME_OBSIDIAN);
+        Bind(wxEVT_MENU, [this](wxCommandEvent &) { SelectThemePalette(theme::ThemeId::TwilightPlum); },
+             ID_THEME_PLUM);
         Bind(wxEVT_MENU, [this](wxCommandEvent &) { Close(true); }, wxID_EXIT);
         Bind(wxEVT_MENU, [this](wxCommandEvent &) { SelectPage(0); }, ID_VIEW_SYSINFO);
         Bind(wxEVT_MENU, [this](wxCommandEvent &) { SelectPage(1); }, ID_VIEW_PROCS);
@@ -197,9 +269,20 @@ private:
     void BuildLayout() {
         auto *root = new wxBoxSizer(wxHORIZONTAL);
 
-        // Left Navy Sidebar
-        m_sidebar = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(252, -1));
-        m_sidebar->SetMinSize(wxSize(224, -1));
+        // Left MDL Surface Sidebar with 1px hairline right divider
+        m_sidebar = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(FromDIP(248), -1));
+        m_sidebar->SetMinSize(wxSize(FromDIP(224), -1));
+        m_sidebar->SetBackgroundStyle(wxBG_STYLE_PAINT);
+        m_sidebar->Bind(wxEVT_PAINT, [this](wxPaintEvent &) {
+            wxAutoBufferedPaintDC dc(m_sidebar);
+            const auto &p = theme::Current();
+            const wxSize sz = m_sidebar->GetClientSize();
+            dc.SetBrush(wxBrush(p.sidebar_bg));
+            dc.SetPen(*wxTRANSPARENT_PEN);
+            dc.DrawRectangle(0, 0, sz.GetWidth(), sz.GetHeight());
+            dc.SetPen(wxPen(p.card_border, 1));
+            dc.DrawLine(sz.GetWidth() - 1, 0, sz.GetWidth() - 1, sz.GetHeight());
+        });
 
         auto *sb_sizer = new wxBoxSizer(wxVERTICAL);
 
@@ -207,30 +290,30 @@ private:
         auto *brand_row = new wxBoxSizer(wxHORIZONTAL);
         const wxString icon_path = utils::FindAppIconPath();
         if (!icon_path.IsEmpty()) {
-            wxBitmap round_logo = utils::LoadCircularBitmap(icon_path, 50);
+            wxBitmap round_logo = utils::LoadCircularBitmap(icon_path, FromDIP(44));
             if (round_logo.IsOk()) {
                 auto *bmp = new wxStaticBitmap(m_sidebar, wxID_ANY, round_logo);
-                brand_row->Add(bmp, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 12);
+                brand_row->Add(bmp, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(12));
             }
         }
 
         auto *brand_text = new wxBoxSizer(wxVERTICAL);
         m_app_title = new wxStaticText(m_sidebar, wxID_ANY, "SysMon");
-        m_app_title->SetFont(theme::FontTitle(17));
+        m_app_title->SetFont(theme::FontTitle(16));
         brand_text->Add(m_app_title, 0);
 
-        m_app_sub = new wxStaticText(m_sidebar, wxID_ANY, "System Monitor  v1.1");
-        m_app_sub->SetFont(theme::FontCaption(10));
-        brand_text->Add(m_app_sub, 0, wxTOP, 1);
+        m_app_sub = new wxStaticText(m_sidebar, wxID_ANY, "System Monitor  v1.2");
+        m_app_sub->SetFont(theme::FontCaption(9));
+        brand_text->Add(m_app_sub, 0, wxTOP, FromDIP(2));
 
         brand_row->Add(brand_text, 1, wxALIGN_CENTER_VERTICAL);
-        sb_sizer->Add(brand_row, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 20);
-        sb_sizer->AddSpacer(22);
+        sb_sizer->Add(brand_row, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(20));
+        sb_sizer->AddSpacer(FromDIP(20));
 
         // Section label
         m_nav_hdr = new wxStaticText(m_sidebar, wxID_ANY, "MONITOR");
-        m_nav_hdr->SetFont(theme::FontSection(9));
-        sb_sizer->Add(m_nav_hdr, 0, wxLEFT | wxBOTTOM, 20);
+        m_nav_hdr->SetFont(theme::FontSection(8));
+        sb_sizer->Add(m_nav_hdr, 0, wxLEFT | wxBOTTOM, FromDIP(20));
 
         const std::array<std::pair<wxString, wxString>, 5> items = {{
             {"System Information", wxString::FromUTF8("\xE2\x9A\xA1")},
@@ -244,24 +327,24 @@ private:
             auto *btn = new HigNavButton(m_sidebar, items[i].first, items[i].second,
                                          [this, idx = i]() { SelectPage(idx); });
             m_nav_buttons[i] = btn;
-            sb_sizer->Add(btn, 0, wxEXPAND | wxBOTTOM, 4);
+            sb_sizer->Add(btn, 0, wxEXPAND | wxBOTTOM, FromDIP(4));
         }
 
         sb_sizer->AddStretchSpacer(1);
 
         // Dark / Light Mode Switcher Pill
-        m_theme_btn = new HigNavButton(m_sidebar, "Dark Mode", wxString::FromUTF8("\xE2\x98\xBE"),
+        m_theme_btn = new HigNavButton(m_sidebar, "Dark mode", wxString::FromUTF8("\xE2\x98\xBE"),
                                        [this]() { ToggleTheme(); });
-        sb_sizer->Add(m_theme_btn, 0, wxEXPAND | wxBOTTOM, 8);
+        sb_sizer->Add(m_theme_btn, 0, wxEXPAND | wxBOTTOM, FromDIP(8));
 
-        // Live Quick Telemetry Footer
-        m_footer_panel = new wxPanel(m_sidebar, wxID_ANY);
+        // Live Quick Telemetry Footer (MDL rounded surface pill + tabular monospace)
+        m_footer_panel = new MdlFooterCard(m_sidebar);
         auto *footer_sizer = new wxBoxSizer(wxVERTICAL);
-        m_footer_stats = new wxStaticText(m_footer_panel, wxID_ANY, "CPU --%   |   RAM --%");
-        m_footer_stats->SetFont(theme::FontCaption(10));
-        footer_sizer->Add(m_footer_stats, 0, wxALL, 12);
+        m_footer_stats = new wxStaticText(m_footer_panel, wxID_ANY, "CPU  --%  |  RAM  --%");
+        m_footer_stats->SetFont(theme::FontMono(9));
+        footer_sizer->Add(m_footer_stats, 0, wxALIGN_CENTER_HORIZONTAL | wxALL, FromDIP(12));
         m_footer_panel->SetSizer(footer_sizer);
-        sb_sizer->Add(m_footer_panel, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 14);
+        sb_sizer->Add(m_footer_panel, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(16));
 
         m_sidebar->SetSizer(sb_sizer);
         root->Add(m_sidebar, 0, wxEXPAND);
@@ -290,22 +373,33 @@ private:
         ApplyTheme();
     }
 
+    void SelectThemePalette(theme::ThemeId id) {
+        theme::SetThemeId(id);
+        ApplyTheme();
+    }
+
     void ApplyTheme() {
         const auto &p = theme::Current();
         SetBackgroundColour(p.canvas_bg);
         if (m_book) m_book->SetBackgroundColour(p.canvas_bg);
-        if (m_sidebar) m_sidebar->SetBackgroundColour(p.sidebar_bg);
-        if (m_app_title) m_app_title->SetForegroundColour(p.text_on_navy);
-        if (m_app_sub) m_app_sub->SetForegroundColour(p.accent_soft);
+        if (m_sidebar) {
+            m_sidebar->SetBackgroundColour(p.sidebar_bg);
+            m_sidebar->Refresh(false);
+        }
+        if (m_app_title) m_app_title->SetForegroundColour(p.text_primary);
+        if (m_app_sub) m_app_sub->SetForegroundColour(p.text_muted);
         if (m_nav_hdr) m_nav_hdr->SetForegroundColour(p.text_muted);
-        if (m_footer_panel) m_footer_panel->SetBackgroundColour(p.sidebar_footer);
-        if (m_footer_stats) m_footer_stats->SetForegroundColour(p.accent_soft);
+        if (m_footer_panel) {
+            m_footer_panel->SetBackgroundColour(p.sidebar_footer);
+            m_footer_panel->Refresh(false);
+        }
+        if (m_footer_stats) m_footer_stats->SetForegroundColour(p.accent);
 
         if (m_theme_btn) {
             if (theme::IsDarkMode()) {
-                m_theme_btn->SetLabelText("Light Mode", wxString::FromUTF8("\xE2\x98\x80"));
+                m_theme_btn->SetLabelText("Light mode", wxString::FromUTF8("\xE2\x98\x80"));
             } else {
-                m_theme_btn->SetLabelText("Dark Mode", wxString::FromUTF8("\xE2\x98\xBE"));
+                m_theme_btn->SetLabelText("Dark mode", wxString::FromUTF8("\xE2\x98\xBE"));
             }
         }
         for (auto *btn : m_nav_buttons) {
@@ -353,7 +447,7 @@ private:
     void ShowAbout() {
         wxAboutDialogInfo info;
         info.SetName("SysMon");
-        info.SetVersion("1.1");
+        info.SetVersion("1.2");
         info.SetDescription(
             "A clean, fast Linux system monitor to understand your computer at a glance.\n\n"
             "Monitor processor, memory, whole-drive storage, running apps, hardware telemetry, "
@@ -394,7 +488,7 @@ private:
             {"MIT License Terms", mit_text, false},
         };
         theme::ShowDetailDialog(this, "SysMon - MIT License", "MIT License",
-                                "SysMon v1.1  -  Free & Open Source Software", rows, blocks);
+                                "SysMon v1.2  -  Free & Open Source Software", rows, blocks);
     }
 
     wxPanel *m_sidebar{nullptr};

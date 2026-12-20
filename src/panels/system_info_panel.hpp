@@ -1,11 +1,11 @@
 #pragma once
 
+#include "responsive_chart_view.hpp"
 #include "telemetry.hpp"
 #include "theme.hpp"
 
 #include <chartplus/kernel/chart_bar_graph.hpp>
 #include <chartplus/kernel/chart_pie.hpp>
-#include <chartplus/ui/wx/chartplus_wx.hpp>
 #include <wx/panel.h>
 #include <wx/scrolwin.h>
 #include <wx/statbmp.h>
@@ -30,30 +30,31 @@ public:
 
 private:
     void BuildUi();
-    void UpdateFastMetrics();
-    void UpdatePowerMetrics();
+    void UpdateFastMetrics(bool force_ui = false);
+    void UpdatePowerMetrics(bool query_upower = false);
     void UpdateDiskMetrics();
     void UpdateOsStaticInfo();
 
     telemetry::CpuSampler m_cpu_sampler;
     double m_last_cpu_pct{0.0};
     double m_last_mem_pct{0.0};
+    bool m_power_upower_probed{false};
 
     wxScrolledWindow *m_scroll{nullptr};
     theme::HigPageHeader *m_header{nullptr};
     std::vector<theme::HigCardPanel *> m_cards;
 
-    // Charts
-    wxChartPlusCtrl *m_cpu_ctrl{nullptr};
+    // Charts (viewport-responsive font scaling)
+    ResponsiveChartView *m_cpu_ctrl{nullptr};
     std::shared_ptr<chartplus::kernel::ChartPie> m_cpu_chart;
 
-    wxChartPlusCtrl *m_mem_ctrl{nullptr};
+    ResponsiveChartView *m_mem_ctrl{nullptr};
     std::shared_ptr<chartplus::kernel::ChartPie> m_mem_chart;
 
-    wxChartPlusCtrl *m_disk_ctrl{nullptr};
+    ResponsiveChartView *m_disk_ctrl{nullptr};
     std::shared_ptr<chartplus::kernel::ChartPie> m_disk_chart;
 
-    wxChartPlusCtrl *m_bat_ctrl{nullptr};
+    ResponsiveChartView *m_bat_ctrl{nullptr};
     std::shared_ptr<chartplus::kernel::ChartBarGraph> m_bat_chart;
 
     // Labels & OS Logo Showcase

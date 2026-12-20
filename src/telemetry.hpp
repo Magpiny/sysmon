@@ -1,12 +1,15 @@
 #pragma once
 
+#include <sys/types.h>
 #include <wx/arrstr.h>
 #include <wx/string.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace sysmon::telemetry {
@@ -84,10 +87,24 @@ struct ProcessInfo {
     wxString name;
     double cpu_pct{0.0};
     double ram_pct{0.0};
+    long long pss_kib{0};
     long long rss_kib{0};
+    long long shared_kib{0};
+    long long private_kib{0};
+    bool has_pss{false};
+    double cpu_time_seconds{0.0};
     wxString cpu_time;
     wxString command;
     int icon_index{-1};
+};
+
+struct ProcessListSnapshot {
+    std::vector<ProcessInfo> processes;
+    double system_cpu_pct{0.0};
+    std::uint64_t mem_total_bytes{0};
+    std::uint64_t mem_used_bytes{0};
+    double mem_used_pct{0.0};
+    bool has_cpu_delta{false};
 };
 
 struct NetworkSnapshot {
@@ -162,6 +179,7 @@ struct InstalledAppInfo {
     wxString architecture;
     wxString licenses;
     wxString size;
+    std::uint64_t size_bytes{0};
     wxString install_reason;
     wxString depends_on;
     wxString install_date;
@@ -216,6 +234,37 @@ private:
     CoreTicks m_prev_total{};
     std::vector<CoreTicks> m_prev_cores;
     bool m_initialized{false};
+
+    // Cached static CPU identity (read once)
+    bool m_static_loaded{false};
+    int m_cached_physical_cores{1};
+    int m_cached_logical_threads{1};
+    std::string m_cached_model_name;
+    std::string m_cached_vendor_id;
+    std::string m_cached_architecture;
+    std::vector<std::string> m_cpufreq_paths;
+};
+
+class ProcessSampler {
+public:
+    ProcessSampler();
+    [[nodiscard]] ProcessListSnapshot Sample();
+
+private:
+    struct ProcTickEntry {
+        unsigned long long starttime{0};
+        unsigned long long total_ticks{0};
+    };
+
+    wxString ResolveUsername(uid_t uid);
+
+    long m_clk_tck{100};
+    long m_page_size{4096};
+    unsigned long long m_prev_cpu_total{0};
+    unsigned long long m_prev_cpu_idle{0};
+    bool m_initialized{false};
+    std::unordered_map<long, ProcTickEntry> m_prev_proc_ticks;
+    std::unordered_map<uid_t, wxString> m_uid_cache;
 };
 
 class NetworkSampler {
@@ -226,6 +275,7 @@ private:
     std::uint64_t m_prev_tx{0};
     std::uint64_t m_prev_rx{0};
     std::string m_prev_iface;
+    std::chrono::steady_clock::time_point m_prev_time{};
     bool m_initialized{false};
 };
 
@@ -233,6 +283,7 @@ private:
 [[nodiscard]] MemorySnapshot ReadMemorySnapshot();
 [[nodiscard]] PrimaryDiskSnapshot ReadPrimaryDiskSnapshot();
 [[nodiscard]] OsSnapshot ReadOsSnapshot();
+[[nodiscard]] long ReadUptimeSeconds();
 [[nodiscard]] BatterySnapshot ReadBatterySnapshot(bool query_upower = true);
 [[nodiscard]] std::vector<ProcessInfo> ReadProcessList();
 [[nodiscard]] DisplaySnapshot ReadDisplaySnapshot();

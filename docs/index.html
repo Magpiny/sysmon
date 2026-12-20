@@ -27,7 +27,7 @@
       <a href="#top" class="brand">
         <img src="sysmon.svg" alt="SysMon logo" class="brand-logo" />
         <span class="brand-name">SysMon</span>
-        <span class="version-pill">v1.1</span>
+        <span class="version-pill">v1.2</span>
       </a>
 
       <button class="nav-toggle" id="navToggle" type="button" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="navLinks">
@@ -221,10 +221,10 @@
 
         <div class="install-box">
           <div class="tabs" role="tablist" aria-label="Choose your Linux distribution">
-            <button class="tab active" type="button" data-target="arch" role="tab">Arch / CachyOS</button>
-            <button class="tab" type="button" data-target="ubuntu" role="tab">Ubuntu / Debian</button>
-            <button class="tab" type="button" data-target="fedora" role="tab">Fedora / RHEL</button>
-            <button class="tab" type="button" data-target="appimage" role="tab">AppImage</button>
+            <button class="tab active" type="button" data-target="arch" role="tab" aria-selected="true">Arch / CachyOS</button>
+            <button class="tab" type="button" data-target="ubuntu" role="tab" aria-selected="false">Ubuntu / Debian / Kali</button>
+            <button class="tab" type="button" data-target="fedora" role="tab" aria-selected="false">Fedora / RHEL</button>
+            <button class="tab" type="button" data-target="appimage" role="tab" aria-selected="false">AppImage</button>
           </div>
 
           <div class="tab-panels">
@@ -235,16 +235,16 @@ yay -S sysinfoviewer
 sysmon</code></pre>
 
             <pre class="code-panel" id="panel-ubuntu"><code># Download the .deb package from GitHub Releases, then run:
-sudo apt install ./sysmon_1.1_amd64.deb
+sudo apt install ./sysmon_1.2_amd64.deb
 sysmon</code></pre>
 
             <pre class="code-panel" id="panel-fedora"><code># Download the .rpm package from GitHub Releases, then run:
-sudo dnf install ./sysmon-1.1-1.x86_64.rpm
+sudo dnf install ./sysmon-1.2-1.x86_64.rpm
 sysmon</code></pre>
 
             <pre class="code-panel" id="panel-appimage"><code># Download the AppImage from GitHub Releases, then run:
-chmod +x SysMon-1.1-x86_64.AppImage
-./SysMon-1.1-x86_64.AppImage</code></pre>
+chmod +x SysMon-1.2-x86_64.AppImage
+./SysMon-1.2-x86_64.AppImage</code></pre>
           </div>
 
           <div class="install-actions">
@@ -274,7 +274,7 @@ chmod +x SysMon-1.1-x86_64.AppImage
   <!-- Fullscreen Lightbox for Screenshots -->
   <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Enlarged screenshot" hidden>
     <button class="lightbox-close" type="button" id="lightboxClose" aria-label="Close fullscreen view">&times;</button>
-    <img id="lightboxImg" src="" alt="" />
+    <img id="lightboxImg" alt="" />
     <p class="lightbox-caption" id="lightboxCaption"></p>
   </div>
 

@@ -6,7 +6,7 @@
 
 **A clean, fast system monitor for Linux — understand your computer at a glance.**
 
-[![Download](https://img.shields.io/badge/Download-v1.1-0EA5E9?style=for-the-badge&labelColor=0B1F3A)](https://github.com/Magpiny/sysmon/releases)
+[![Download](https://img.shields.io/badge/Download-v1.2-0EA5E9?style=for-the-badge&labelColor=0B1F3A)](https://github.com/Magpiny/sysmon/releases)
 [![Website](https://img.shields.io/badge/Website-Live%20Showcase-38BDF8?style=for-the-badge&labelColor=0B1F3A)](https://magpiny.github.io/sysmon/)
 [![License](https://img.shields.io/badge/License-MIT-38BDF8?style=for-the-badge&labelColor=0B1F3A)](LICENSE)
 
@@ -61,20 +61,20 @@ sysmon
 ### Ubuntu, Debian & Linux Mint (`.deb`)
 Download the `.deb` file from [GitHub Releases](https://github.com/Magpiny/sysmon/releases), then install it:
 ```bash
-sudo apt install ./sysmon_1.1_amd64.deb
+sudo apt install ./sysmon_1.2_amd64.deb
 ```
 
 ### Fedora, RHEL & AlmaLinux (`.rpm`)
 Download the `.rpm` file from [GitHub Releases](https://github.com/Magpiny/sysmon/releases), then install it:
 ```bash
-sudo dnf install ./sysmon-1.1-1.x86_64.rpm
+sudo dnf install ./sysmon-1.2-1.x86_64.rpm
 ```
 
 ### Any Linux Distro (`AppImage`)
 Download the `.AppImage` from [GitHub Releases](https://github.com/Magpiny/sysmon/releases) — no installation needed:
 ```bash
-chmod +x SysMon-1.1-x86_64.AppImage
-./SysMon-1.1-x86_64.AppImage
+chmod +x SysMon-1.2-x86_64.AppImage
+./SysMon-1.2-x86_64.AppImage
 ```
 
 ---

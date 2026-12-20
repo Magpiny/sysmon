@@ -11,6 +11,7 @@
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <pwd.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -25,6 +26,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -41,6 +44,7 @@
 #include <sstream>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 
 namespace sysmon::telemetry {
 
@@ -61,6 +65,79 @@ bool ParseProcStatLine(const std::string &line, unsigned long long &idle_all,
     idle_all = idle + iowait;
     total_all = user + nice + sys + idle + iowait + irq + softirq + steal;
     return true;
+}
+
+std::string ReadDesktopEnvFromEnv() {
+    for (const char *var : {"XDG_CURRENT_DESKTOP", "DESKTOP_SESSION", "GDMSESSION"}) {
+        if (const char *val = std::getenv(var); val && val[0] != '\0') {
+            return val;
+        }
+    }
+    return "Unknown";
+}
+
+// Reads a small /proc or /sys file directly into a caller-provided stack buffer (zero heap allocs)
+ssize_t ReadSmallFile(const char *path, char *buf, std::size_t buf_size) noexcept {
+    if (buf_size < 2) {
+        return -1;
+    }
+    const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    std::size_t total = 0;
+    while (total + 1 < buf_size) {
+        const ssize_t n = ::read(fd, buf + total, buf_size - 1 - total);
+        if (n <= 0) {
+            break;
+        }
+        total += static_cast<std::size_t>(n);
+    }
+    ::close(fd);
+    buf[total] = '\0';
+    return static_cast<ssize_t>(total);
+}
+
+wxString FormatCpuTime(double total_seconds) {
+    if (total_seconds < 0.0 || !std::isfinite(total_seconds)) {
+        return "00:00:00";
+    }
+    const auto secs_all = static_cast<unsigned long long>(total_seconds);
+    const unsigned long long days = secs_all / 86400ULL;
+    const unsigned long long hours = (secs_all % 86400ULL) / 3600ULL;
+    const unsigned long long mins = (secs_all % 3600ULL) / 60ULL;
+    const unsigned long long secs = secs_all % 60ULL;
+    if (days > 0) {
+        return wxString::Format("%llu-%02llu:%02llu:%02llu", days, hours, mins, secs);
+    }
+    return wxString::Format("%02llu:%02llu:%02llu", hours, mins, secs);
+}
+
+std::uint64_t ParseHumanSizeToBytes(const wxString &size_str) {
+    const std::string s = utils::Trim(size_str.ToStdString());
+    if (s.empty()) {
+        return 0ULL;
+    }
+    char *endptr = nullptr;
+    const double val = std::strtod(s.c_str(), &endptr);
+    if (endptr == s.c_str() || val <= 0.0 || !std::isfinite(val)) {
+        return 0ULL;
+    }
+    std::string unit = utils::Trim(endptr);
+    for (char &ch : unit) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    double mult = 1.0;
+    if (unit == "kib" || unit == "kb" || unit == "k") {
+        mult = 1024.0;
+    } else if (unit == "mib" || unit == "mb" || unit == "m") {
+        mult = 1024.0 * 1024.0;
+    } else if (unit == "gib" || unit == "gb" || unit == "g") {
+        mult = 1024.0 * 1024.0 * 1024.0;
+    } else if (unit == "tib" || unit == "tb" || unit == "t") {
+        mult = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+    }
+    return static_cast<std::uint64_t>(std::llround(val * mult));
 }
 
 std::string FindRootMountSource() {
@@ -188,47 +265,127 @@ bool GetEdidFromDrm(std::vector<unsigned char> &edid_data) {
 CpuSnapshot CpuSampler::Sample() {
     CpuSnapshot snap;
 
-    // Static + frequency info from /proc/cpuinfo
-    std::ifstream cpuinfo("/proc/cpuinfo");
-    std::string line;
-    int threads = 0;
-    int cores_per_pkg = 0;
+    // Cache static CPU identity & cpufreq sysfs paths once
+    if (!m_static_loaded) {
+        std::ifstream cpuinfo("/proc/cpuinfo");
+        std::string line;
+        int threads = 0;
+        int cores_per_pkg = 0;
+        int cur_phys_id = -1;
+        int cur_core_id = -1;
+        std::set<std::pair<int, int>> unique_cores;
+
+        auto flush_core_pair = [&]() {
+            if (cur_phys_id >= 0 && cur_core_id >= 0) {
+                unique_cores.emplace(cur_phys_id, cur_core_id);
+            }
+            cur_phys_id = -1;
+            cur_core_id = -1;
+        };
+
+        while (std::getline(cpuinfo, line)) {
+            if (line.empty()) {
+                flush_core_pair();
+                continue;
+            }
+            const std::size_t colon = line.find(':');
+            if (colon == std::string::npos) {
+                continue;
+            }
+            const std::string key = utils::Trim(std::string_view(line).substr(0, colon));
+            const std::string val = utils::Trim(std::string_view(line).substr(colon + 1));
+            if (key == "processor") {
+                ++threads;
+            } else if (key == "physical id") {
+                try {
+                    cur_phys_id = std::stoi(val);
+                } catch (...) {
+                }
+            } else if (key == "core id") {
+                try {
+                    cur_core_id = std::stoi(val);
+                } catch (...) {
+                }
+            } else if (key == "cpu cores" && cores_per_pkg == 0) {
+                try {
+                    cores_per_pkg = std::stoi(val);
+                } catch (...) {
+                }
+            } else if (key == "model name" && m_cached_model_name.empty()) {
+                m_cached_model_name = val;
+            } else if (key == "vendor_id" && m_cached_vendor_id.empty()) {
+                m_cached_vendor_id = val;
+            }
+        }
+        flush_core_pair();
+
+        m_cached_logical_threads = std::max(1, threads);
+        if (!unique_cores.empty()) {
+            m_cached_physical_cores = static_cast<int>(unique_cores.size());
+        } else if (cores_per_pkg > 0) {
+            m_cached_physical_cores = cores_per_pkg;
+        } else {
+            m_cached_physical_cores = m_cached_logical_threads;
+        }
+
+        struct utsname uts{};
+        if (uname(&uts) == 0) {
+            m_cached_architecture = uts.machine;
+        }
+
+        // Discover per-CPU cpufreq scaling_cur_freq files once for fast live frequency reads
+        std::error_code ec;
+        for (int i = 0; i < m_cached_logical_threads; ++i) {
+            const std::string freq_path =
+                "/sys/devices/system/cpu/cpu" + std::to_string(i) + "/cpufreq/scaling_cur_freq";
+            if (fs::is_regular_file(freq_path, ec)) {
+                m_cpufreq_paths.push_back(freq_path);
+            }
+        }
+        m_static_loaded = true;
+    }
+
+    snap.logical_threads = m_cached_logical_threads;
+    snap.physical_cores = m_cached_physical_cores;
+    snap.model_name = m_cached_model_name;
+    snap.vendor_id = m_cached_vendor_id;
+    snap.architecture = m_cached_architecture;
+
+    // Live average CPU frequency: prefer fast sysfs cpufreq, fall back to /proc/cpuinfo
     double mhz_sum = 0.0;
     int mhz_count = 0;
-    while (std::getline(cpuinfo, line)) {
-        const std::size_t colon = line.find(':');
-        if (colon == std::string::npos) {
-            continue;
-        }
-        const std::string key = utils::Trim(std::string_view(line).substr(0, colon));
-        const std::string val = utils::Trim(std::string_view(line).substr(colon + 1));
-        if (key == "processor") {
-            ++threads;
-        } else if (key == "cpu cores" && cores_per_pkg == 0) {
-            try {
-                cores_per_pkg = std::stoi(val);
-            } catch (...) {
+    if (!m_cpufreq_paths.empty()) {
+        char fbuf[64];
+        for (const auto &path : m_cpufreq_paths) {
+            if (ReadSmallFile(path.c_str(), fbuf, sizeof(fbuf)) > 0) {
+                char *endptr = nullptr;
+                const double khz = std::strtod(fbuf, &endptr);
+                if (endptr != fbuf && khz > 0.0) {
+                    mhz_sum += khz / 1000.0;
+                    ++mhz_count;
+                }
             }
-        } else if (key == "cpu MHz") {
-            try {
-                mhz_sum += std::stod(val);
-                ++mhz_count;
-            } catch (...) {
-            }
-        } else if (key == "model name" && snap.model_name.empty()) {
-            snap.model_name = val;
-        } else if (key == "vendor_id" && snap.vendor_id.empty()) {
-            snap.vendor_id = val;
         }
     }
-    snap.logical_threads = std::max(1, threads);
-    snap.physical_cores = cores_per_pkg > 0 ? cores_per_pkg : snap.logical_threads;
+    if (mhz_count == 0) {
+        std::ifstream cpuinfo("/proc/cpuinfo");
+        std::string line;
+        while (std::getline(cpuinfo, line)) {
+            if (line.rfind("cpu MHz", 0) == 0) {
+                const std::size_t colon = line.find(':');
+                if (colon != std::string::npos) {
+                    const char *start = line.c_str() + colon + 1;
+                    char *endptr = nullptr;
+                    const double mhz = std::strtod(start, &endptr);
+                    if (endptr != start && mhz > 0.0) {
+                        mhz_sum += mhz;
+                        ++mhz_count;
+                    }
+                }
+            }
+        }
+    }
     snap.avg_mhz = mhz_count > 0 ? (mhz_sum / mhz_count) : 0.0;
-
-    struct utsname uts{};
-    if (uname(&uts) == 0) {
-        snap.architecture = uts.machine;
-    }
 
     // Load average
     const std::string load_raw = utils::ReadFirstLine("/proc/loadavg");
@@ -242,12 +399,15 @@ CpuSnapshot CpuSampler::Sample() {
 
     // Utilization from /proc/stat
     std::ifstream stat_file("/proc/stat");
+    std::string line;
     std::vector<CoreTicks> cur_cores;
+    cur_cores.reserve(static_cast<std::size_t>(m_cached_logical_threads));
     CoreTicks cur_total{};
     while (std::getline(stat_file, line)) {
         if (line.rfind("cpu ", 0) == 0) {
             ParseProcStatLine(line, cur_total.idle, cur_total.total);
-        } else if (line.rfind("cpu", 0) == 0 && line.size() > 3 && std::isdigit(line[3])) {
+        } else if (line.rfind("cpu", 0) == 0 && line.size() > 3 &&
+                   std::isdigit(static_cast<unsigned char>(line[3]))) {
             CoreTicks ct{};
             if (ParseProcStatLine(line, ct.idle, ct.total)) {
                 cur_cores.push_back(ct);
@@ -261,8 +421,10 @@ CpuSnapshot CpuSampler::Sample() {
         const unsigned long long d_idle =
             cur_total.idle > m_prev_total.idle ? (cur_total.idle - m_prev_total.idle) : 0ULL;
         if (d_total > 0) {
+            const unsigned long long d_active = d_total > d_idle ? (d_total - d_idle) : 0ULL;
             snap.total_usage_pct =
-                std::clamp(100.0 * static_cast<double>(d_total - d_idle) / d_total, 0.0, 100.0);
+                std::clamp(100.0 * static_cast<double>(d_active) / static_cast<double>(d_total),
+                           0.0, 100.0);
         }
 
         snap.per_core_pct.resize(cur_cores.size(), 0.0);
@@ -274,8 +436,10 @@ CpuSnapshot CpuSampler::Sample() {
                                               ? (cur_cores[i].idle - m_prev_cores[i].idle)
                                               : 0ULL;
             if (dt > 0) {
+                const unsigned long long da = dt > di ? (dt - di) : 0ULL;
                 snap.per_core_pct[i] =
-                    std::clamp(100.0 * static_cast<double>(dt - di) / dt, 0.0, 100.0);
+                    std::clamp(100.0 * static_cast<double>(da) / static_cast<double>(dt), 0.0,
+                               100.0);
             }
         }
     } else {
@@ -296,7 +460,7 @@ MemorySnapshot ReadMemorySnapshot() {
     std::ifstream meminfo("/proc/meminfo");
     std::string line;
     std::uint64_t mem_total_kb = 0, mem_free_kb = 0, mem_avail_kb = 0;
-    std::uint64_t buffers_kb = 0, cached_kb = 0, sreclaim_kb = 0;
+    std::uint64_t buffers_kb = 0, cached_kb = 0, sreclaim_kb = 0, shmem_kb = 0;
     std::uint64_t swap_total_kb = 0, swap_free_kb = 0;
 
     while (std::getline(meminfo, line)) {
@@ -318,6 +482,8 @@ MemorySnapshot ReadMemorySnapshot() {
             cached_kb = val;
         } else if (key == "SReclaimable:") {
             sreclaim_kb = val;
+        } else if (key == "Shmem:") {
+            shmem_kb = val;
         } else if (key == "SwapTotal:") {
             swap_total_kb = val;
         } else if (key == "SwapFree:") {
@@ -325,10 +491,15 @@ MemorySnapshot ReadMemorySnapshot() {
         }
     }
 
+    // KDE System Monitor (ksystemstats) memory math:
+    //   Used      = MemTotal - MemAvailable
+    //   Cache     = Buffers + Cached + SReclaimable - Shmem (excludes non-reclaimable tmpfs/shmem)
     snap.total_bytes = mem_total_kb * 1024ULL;
     snap.free_bytes = mem_free_kb * 1024ULL;
     snap.available_bytes = mem_avail_kb > 0 ? (mem_avail_kb * 1024ULL) : snap.free_bytes;
-    snap.cached_bytes = (buffers_kb + cached_kb + sreclaim_kb) * 1024ULL;
+    const std::uint64_t raw_cache_kb = buffers_kb + cached_kb + sreclaim_kb;
+    const std::uint64_t cache_kb = raw_cache_kb > shmem_kb ? (raw_cache_kb - shmem_kb) : 0ULL;
+    snap.cached_bytes = cache_kb * 1024ULL;
     snap.used_bytes = snap.total_bytes > snap.available_bytes
                           ? (snap.total_bytes - snap.available_bytes)
                           : 0ULL;
@@ -462,15 +633,7 @@ OsSnapshot ReadOsSnapshot() {
         snap.hostname = uts.nodename;
     }
 
-    for (const char *var : {"XDG_CURRENT_DESKTOP", "DESKTOP_SESSION", "GDMSESSION"}) {
-        if (const char *val = std::getenv(var); val && val[0] != '\0') {
-            snap.desktop_env = val;
-            break;
-        }
-    }
-    if (snap.desktop_env.empty()) {
-        snap.desktop_env = "Unknown";
-    }
+    snap.desktop_env = ReadDesktopEnvFromEnv();
 
     if (const char *u = std::getenv("USER"); u && u[0] != '\0') {
         snap.username = u;
@@ -478,11 +641,16 @@ OsSnapshot ReadOsSnapshot() {
         snap.username = "unknown";
     }
 
+    snap.uptime_seconds = ReadUptimeSeconds();
+    return snap;
+}
+
+long ReadUptimeSeconds() {
     struct sysinfo si{};
     if (sysinfo(&si) == 0) {
-        snap.uptime_seconds = si.uptime;
+        return si.uptime;
     }
-    return snap;
+    return 0;
 }
 
 // ============================================================================
@@ -521,7 +689,16 @@ BatterySnapshot ReadBatterySnapshot(bool query_upower) {
     }
     snap.technology = utils::ReadFirstLine(snap.sysfs_path + "technology");
     snap.capacity_level = utils::ReadFirstLine(snap.sysfs_path + "capacity_level");
-    snap.percentage = static_cast<int>(read_dbl("capacity"));
+    if (auto v = utils::ReadFirstLine(snap.sysfs_path + "manufacturer"); !v.empty()) {
+        snap.vendor = v;
+    }
+    if (auto m = utils::ReadFirstLine(snap.sysfs_path + "model_name"); !m.empty()) {
+        snap.model = m;
+    }
+    if (auto s = utils::ReadFirstLine(snap.sysfs_path + "serial_number"); !s.empty()) {
+        snap.serial = s;
+    }
+    snap.percentage = static_cast<int>(std::lround(read_dbl("capacity")));
     snap.cycle_count = static_cast<int>(read_dbl("cycle_count"));
     snap.voltage_v = read_dbl("voltage_now") / 1e6;
     snap.voltage_min_design_v = read_dbl("voltage_min_design") / 1e6;
@@ -552,16 +729,22 @@ BatterySnapshot ReadBatterySnapshot(bool query_upower) {
 
     if (snap.power_rate_w > 0.01) {
         const double hours = (snap.state == "Charging")
-                                 ? (snap.energy_full_wh - snap.energy_now_wh) / snap.power_rate_w
+                                 ? std::max(0.0, snap.energy_full_wh - snap.energy_now_wh) /
+                                       snap.power_rate_w
                                  : snap.energy_now_wh / snap.power_rate_w;
         if (hours > 0.0 && hours < 200.0) {
             const int h = static_cast<int>(hours);
-            const int m = static_cast<int>((hours - h) * 60.0);
-            snap.time_remaining = wxString::Format("%d h %02d min", h, m).ToStdString();
+            const int m = static_cast<int>(std::lround((hours - h) * 60.0));
+            const int adj_h = h + (m >= 60 ? 1 : 0);
+            const int adj_m = m % 60;
+            snap.time_remaining = wxString::Format("%d h %02d min", adj_h, adj_m).ToStdString();
         }
     }
 
-    if (query_upower) {
+    const bool need_upower =
+        query_upower && (snap.vendor == "Unknown" || snap.model == "Unknown" ||
+                         snap.time_remaining == "N/A");
+    if (need_upower) {
         wxArrayString devs;
         if (utils::RunCommand("upower -e", devs) == 0) {
             wxString bat_dev;
@@ -605,41 +788,315 @@ BatterySnapshot ReadBatterySnapshot(bool query_upower) {
 }
 
 // ============================================================================
-// Processes
+// Processes (direct /proc reader with real-time delta CPU % and exact RAM %)
 // ============================================================================
-std::vector<ProcessInfo> ReadProcessList() {
-    std::vector<ProcessInfo> list;
-    wxArrayString output;
-    (void)utils::RunCommand("ps -eo pid,user,pcpu,pmem,rss,time,comm,args --sort=-pcpu", output);
-    for (std::size_t i = 1; i < output.GetCount(); ++i) {
-        wxStringTokenizer tok(output[i], " ", wxTOKEN_STRTOK);
-        wxArrayString fields;
-        while (tok.HasMoreTokens()) {
-            fields.Add(tok.GetNextToken());
-        }
-        if (fields.size() < 7) {
-            continue;
-        }
-        ProcessInfo p;
-        p.pid = wxAtol(fields[0]);
-        p.user = fields[1];
-        fields[2].ToDouble(&p.cpu_pct);
-        fields[3].ToDouble(&p.ram_pct);
-        fields[4].ToLongLong(&p.rss_kib);
-        p.cpu_time = fields[5];
-        p.name = fields[6];
-        if (fields.size() > 7) {
-            wxArrayString parts;
-            for (std::size_t k = 7; k < fields.size(); ++k) {
-                parts.Add(fields[k]);
-            }
-            p.command = wxJoin(parts, ' ');
-        } else {
-            p.command = p.name;
-        }
-        list.push_back(std::move(p));
+ProcessSampler::ProcessSampler() {
+    const long ticks = ::sysconf(_SC_CLK_TCK);
+    if (ticks > 0) {
+        m_clk_tck = ticks;
     }
-    return list;
+    const long page_sz = ::sysconf(_SC_PAGESIZE);
+    if (page_sz > 0) {
+        m_page_size = page_sz;
+    }
+}
+
+wxString ProcessSampler::ResolveUsername(uid_t uid) {
+    if (auto it = m_uid_cache.find(uid); it != m_uid_cache.end()) {
+        return it->second;
+    }
+    struct passwd pwd{};
+    struct passwd *result = nullptr;
+    std::array<char, 1024> buf{};
+    wxString name;
+    if (::getpwuid_r(uid, &pwd, buf.data(), buf.size(), &result) == 0 && result != nullptr &&
+        result->pw_name != nullptr) {
+        name = wxString::FromUTF8(result->pw_name);
+    } else {
+        name = wxString::Format("%u", static_cast<unsigned int>(uid));
+    }
+    m_uid_cache.emplace(uid, name);
+    return name;
+}
+
+ProcessListSnapshot ProcessSampler::Sample() {
+    ProcessListSnapshot snap;
+
+    // 1. Read total system CPU jiffies from /proc/stat
+    unsigned long long cur_cpu_idle = 0;
+    unsigned long long cur_cpu_total = 0;
+    {
+        std::ifstream stat_file("/proc/stat");
+        std::string line;
+        if (std::getline(stat_file, line) && line.rfind("cpu ", 0) == 0) {
+            ParseProcStatLine(line, cur_cpu_idle, cur_cpu_total);
+        }
+    }
+
+    const unsigned long long d_cpu_total =
+        (m_initialized && cur_cpu_total > m_prev_cpu_total) ? (cur_cpu_total - m_prev_cpu_total)
+                                                            : 0ULL;
+    const unsigned long long d_cpu_idle =
+        (m_initialized && cur_cpu_idle > m_prev_cpu_idle) ? (cur_cpu_idle - m_prev_cpu_idle) : 0ULL;
+    snap.has_cpu_delta = (m_initialized && d_cpu_total > 0);
+    if (snap.has_cpu_delta) {
+        const unsigned long long d_cpu_active =
+            d_cpu_total > d_cpu_idle ? (d_cpu_total - d_cpu_idle) : 0ULL;
+        snap.system_cpu_pct = std::clamp(
+            100.0 * static_cast<double>(d_cpu_active) / static_cast<double>(d_cpu_total), 0.0,
+            100.0);
+    }
+
+    // 2. Read system memory once for exact per-process RAM % and summary consistency
+    const MemorySnapshot mem = ReadMemorySnapshot();
+    snap.mem_total_bytes = mem.total_bytes;
+    snap.mem_used_bytes = mem.used_bytes;
+    snap.mem_used_pct = mem.used_pct;
+
+    // 3. Scan /proc/<pid> directly (no shell/ps subprocess)
+    std::unordered_map<long, ProcTickEntry> next_proc_ticks;
+    next_proc_ticks.reserve(std::max<std::size_t>(m_prev_proc_ticks.size(), 256U));
+    snap.processes.reserve(std::max<std::size_t>(m_prev_proc_ticks.size(), 256U));
+
+    DIR *proc_dir = ::opendir("/proc");
+    if (proc_dir != nullptr) {
+        char path_buf[128];
+        char stat_buf[4096];
+        char statm_buf[256];
+        char rollup_buf[1024];
+        char cmd_buf[4096];
+
+        while (struct dirent *de = ::readdir(proc_dir)) {
+            const char *dname = de->d_name;
+            if (dname[0] < '0' || dname[0] > '9') {
+                continue;
+            }
+            char *endptr = nullptr;
+            const long pid = std::strtol(dname, &endptr, 10);
+            if (endptr == dname || *endptr != '\0' || pid <= 0) {
+                continue;
+            }
+
+            // Get process UID from /proc/<pid> directory ownership
+            std::snprintf(path_buf, sizeof(path_buf), "/proc/%ld", pid);
+            struct stat pid_st{};
+            if (::stat(path_buf, &pid_st) != 0) {
+                continue;
+            }
+
+            // Read /proc/<pid>/stat
+            std::snprintf(path_buf, sizeof(path_buf), "/proc/%ld/stat", pid);
+            const ssize_t stat_len = ReadSmallFile(path_buf, stat_buf, sizeof(stat_buf));
+            if (stat_len <= 0) {
+                continue;
+            }
+
+            // Parse comm safely between first '(' and last ')' (handles spaces & parens in comm)
+            const char *lparen = std::strchr(stat_buf, '(');
+            const char *rparen = std::strrchr(stat_buf, ')');
+            if (!lparen || !rparen || rparen <= lparen) {
+                continue;
+            }
+            const std::string comm(lparen + 1, static_cast<std::size_t>(rparen - lparen - 1));
+
+            // Parse fields after ") ":
+            // idx 0=state, 1=ppid, ..., 11=utime, 12=stime, ..., 19=starttime, 20=vsize, 21=rss
+            const char *cursor = rparen + 1;
+            while (*cursor == ' ') {
+                ++cursor;
+            }
+            if (*cursor == '\0') {
+                continue;
+            }
+            // Skip state char (field 0)
+            ++cursor;
+
+            unsigned long long utime = 0;
+            unsigned long long stime = 0;
+            unsigned long long starttime = 0;
+            long long stat_rss_pages = 0;
+            bool parsed_ok = true;
+
+            for (int field_idx = 1; field_idx <= 21; ++field_idx) {
+                while (*cursor == ' ') {
+                    ++cursor;
+                }
+                if (*cursor == '\0') {
+                    parsed_ok = false;
+                    break;
+                }
+                char *next = nullptr;
+                if (field_idx == 11) {
+                    utime = std::strtoull(cursor, &next, 10);
+                } else if (field_idx == 12) {
+                    stime = std::strtoull(cursor, &next, 10);
+                } else if (field_idx == 19) {
+                    starttime = std::strtoull(cursor, &next, 10);
+                } else if (field_idx == 21) {
+                    stat_rss_pages = std::strtoll(cursor, &next, 10);
+                } else {
+                    (void)std::strtoll(cursor, &next, 10);
+                }
+                if (next == cursor) {
+                    parsed_ok = false;
+                    break;
+                }
+                cursor = next;
+            }
+            if (!parsed_ok) {
+                continue;
+            }
+
+            // Read /proc/<pid>/statm for baseline RSS + Shared pages
+            std::uint64_t rss_pages =
+                stat_rss_pages > 0 ? static_cast<std::uint64_t>(stat_rss_pages) : 0ULL;
+            std::uint64_t shared_pages = 0ULL;
+            std::snprintf(path_buf, sizeof(path_buf), "/proc/%ld/statm", pid);
+            if (ReadSmallFile(path_buf, statm_buf, sizeof(statm_buf)) > 0) {
+                unsigned long long vm_size = 0, vm_res = 0, vm_shr = 0;
+                if (std::sscanf(statm_buf, "%llu %llu %llu", &vm_size, &vm_res, &vm_shr) >= 2) {
+                    rss_pages = vm_res;
+                    shared_pages = std::min(vm_shr, vm_res);
+                }
+            }
+
+            const std::uint64_t page_sz = static_cast<std::uint64_t>(m_page_size);
+            std::uint64_t rss_kib_val = (rss_pages * page_sz) / 1024ULL;
+            std::uint64_t shared_kib_val = (shared_pages * page_sz) / 1024ULL;
+            std::uint64_t private_kib_val =
+                rss_kib_val > shared_kib_val ? (rss_kib_val - shared_kib_val) : 0ULL;
+            // Fallback when smaps_rollup is unreadable (root-owned processes):
+            // KDE libksysguard uses private memory (USS = RSS - Shared) to avoid
+            // double-counting shared libraries across daemons.
+            std::uint64_t pss_kib_val = private_kib_val > 0 ? private_kib_val : rss_kib_val;
+            bool has_pss = false;
+
+            // KDE System Monitor (libksysguard) primary metric:
+            // Parse /proc/<pid>/smaps_rollup for exact PSS (Proportional Set Size) & USS
+            std::snprintf(path_buf, sizeof(path_buf), "/proc/%ld/smaps_rollup", pid);
+            if (ReadSmallFile(path_buf, rollup_buf, sizeof(rollup_buf)) > 0) {
+                std::uint64_t r_rss = 0, r_pss = 0, r_shr_c = 0, r_shr_d = 0;
+                std::uint64_t r_prv_c = 0, r_prv_d = 0;
+                bool found_pss = false;
+                bool found_rss = false;
+                const char *line_ptr = rollup_buf;
+                while (*line_ptr != '\0') {
+                    const char *nl = std::strchr(line_ptr, '\n');
+                    const std::size_t len =
+                        nl ? static_cast<std::size_t>(nl - line_ptr) : std::strlen(line_ptr);
+                    if (len > 4) {
+                        unsigned long long v = 0;
+                        if (std::strncmp(line_ptr, "Pss:", 4) == 0 &&
+                            std::sscanf(line_ptr + 4, "%llu", &v) == 1) {
+                            r_pss = v;
+                            found_pss = true;
+                        } else if (std::strncmp(line_ptr, "Rss:", 4) == 0 &&
+                                   std::sscanf(line_ptr + 4, "%llu", &v) == 1) {
+                            r_rss = v;
+                            found_rss = true;
+                        } else if (std::strncmp(line_ptr, "Shared_Clean:", 13) == 0 &&
+                                   std::sscanf(line_ptr + 13, "%llu", &v) == 1) {
+                            r_shr_c = v;
+                        } else if (std::strncmp(line_ptr, "Shared_Dirty:", 13) == 0 &&
+                                   std::sscanf(line_ptr + 13, "%llu", &v) == 1) {
+                            r_shr_d = v;
+                        } else if (std::strncmp(line_ptr, "Private_Clean:", 14) == 0 &&
+                                   std::sscanf(line_ptr + 14, "%llu", &v) == 1) {
+                            r_prv_c = v;
+                        } else if (std::strncmp(line_ptr, "Private_Dirty:", 14) == 0 &&
+                                   std::sscanf(line_ptr + 14, "%llu", &v) == 1) {
+                            r_prv_d = v;
+                        }
+                    }
+                    if (!nl) {
+                        break;
+                    }
+                    line_ptr = nl + 1;
+                }
+                if (found_pss) {
+                    pss_kib_val = r_pss;
+                    has_pss = true;
+                    if (found_rss) {
+                        rss_kib_val = r_rss;
+                    }
+                    shared_kib_val = r_shr_c + r_shr_d;
+                    private_kib_val = r_prv_c + r_prv_d;
+                }
+            }
+
+            // Read /proc/<pid>/cmdline
+            std::string cmdline;
+            std::snprintf(path_buf, sizeof(path_buf), "/proc/%ld/cmdline", pid);
+            const ssize_t cmd_len = ReadSmallFile(path_buf, cmd_buf, sizeof(cmd_buf));
+            if (cmd_len > 0) {
+                cmdline.reserve(static_cast<std::size_t>(cmd_len));
+                for (ssize_t i = 0; i < cmd_len; ++i) {
+                    const char ch = cmd_buf[i];
+                    cmdline.push_back(ch == '\0' ? ' ' : ch);
+                }
+                cmdline = utils::Trim(cmdline);
+            }
+            if (cmdline.empty()) {
+                cmdline = "[" + comm + "]";
+            }
+
+            const unsigned long long proc_ticks = utime + stime;
+            next_proc_ticks.emplace(pid, ProcTickEntry{starttime, proc_ticks});
+
+            double cpu_pct = 0.0;
+            if (snap.has_cpu_delta) {
+                if (auto prev_it = m_prev_proc_ticks.find(pid);
+                    prev_it != m_prev_proc_ticks.end() &&
+                    prev_it->second.starttime == starttime &&
+                    proc_ticks >= prev_it->second.total_ticks) {
+                    const unsigned long long d_proc = proc_ticks - prev_it->second.total_ticks;
+                    // Normalized to total system CPU capacity (0..100%), matching System Info
+                    cpu_pct = std::clamp(100.0 * static_cast<double>(d_proc) /
+                                             static_cast<double>(d_cpu_total),
+                                         0.0, 100.0);
+                }
+            }
+
+            // RAM % based on KDE-style proportional memory (PSS) / MemTotal
+            const std::uint64_t pss_bytes = pss_kib_val * 1024ULL;
+            const double ram_pct =
+                mem.total_bytes > 0
+                    ? std::clamp(100.0 * static_cast<double>(pss_bytes) /
+                                     static_cast<double>(mem.total_bytes),
+                                 0.0, 100.0)
+                    : 0.0;
+            const double cpu_secs =
+                static_cast<double>(proc_ticks) / static_cast<double>(m_clk_tck);
+
+            ProcessInfo info;
+            info.pid = pid;
+            info.user = ResolveUsername(pid_st.st_uid);
+            info.name = wxString::FromUTF8(comm);
+            info.cpu_pct = cpu_pct;
+            info.ram_pct = ram_pct;
+            info.pss_kib = static_cast<long long>(pss_kib_val);
+            info.rss_kib = static_cast<long long>(rss_kib_val);
+            info.shared_kib = static_cast<long long>(shared_kib_val);
+            info.private_kib = static_cast<long long>(private_kib_val);
+            info.has_pss = has_pss;
+            info.cpu_time_seconds = cpu_secs;
+            info.cpu_time = FormatCpuTime(cpu_secs);
+            info.command = wxString::FromUTF8(cmdline);
+            snap.processes.push_back(std::move(info));
+        }
+        ::closedir(proc_dir);
+    }
+
+    m_prev_cpu_total = cur_cpu_total;
+    m_prev_cpu_idle = cur_cpu_idle;
+    m_prev_proc_ticks = std::move(next_proc_ticks);
+    m_initialized = true;
+    return snap;
+}
+
+std::vector<ProcessInfo> ReadProcessList() {
+    ProcessSampler sampler;
+    return sampler.Sample().processes;
 }
 
 // ============================================================================
@@ -724,17 +1181,25 @@ NetworkSnapshot NetworkSampler::Sample() {
         snap.gateway = "Not found";
     }
 
+    const auto now = std::chrono::steady_clock::now();
     if (m_initialized && snap.interface_name == m_prev_iface) {
-        if (snap.tx_bytes >= m_prev_tx) {
-            snap.upload_kbps = static_cast<double>(snap.tx_bytes - m_prev_tx) / 1024.0;
-        }
-        if (snap.rx_bytes >= m_prev_rx) {
-            snap.download_kbps = static_cast<double>(snap.rx_bytes - m_prev_rx) / 1024.0;
+        const double dt_sec =
+            std::chrono::duration<double>(now - m_prev_time).count();
+        if (dt_sec > 1e-3) {
+            if (snap.tx_bytes >= m_prev_tx) {
+                snap.upload_kbps =
+                    (static_cast<double>(snap.tx_bytes - m_prev_tx) / 1024.0) / dt_sec;
+            }
+            if (snap.rx_bytes >= m_prev_rx) {
+                snap.download_kbps =
+                    (static_cast<double>(snap.rx_bytes - m_prev_rx) / 1024.0) / dt_sec;
+            }
         }
     }
     m_prev_tx = snap.tx_bytes;
     m_prev_rx = snap.rx_bytes;
     m_prev_iface = snap.interface_name;
+    m_prev_time = now;
     m_initialized = true;
     return snap;
 }
@@ -744,7 +1209,7 @@ NetworkSnapshot NetworkSampler::Sample() {
 // ============================================================================
 DisplaySnapshot ReadDisplaySnapshot() {
     DisplaySnapshot snap;
-    snap.desktop_env = ReadOsSnapshot().desktop_env;
+    snap.desktop_env = ReadDesktopEnvFromEnv();
 
     try {
         snap.display_count = wxDisplay::GetCount();
@@ -819,7 +1284,10 @@ DisplaySnapshot ReadDisplaySnapshot() {
             std::ifstream fm(entry.path() / "max_brightness");
             long cur = 0, mx = 0;
             if ((fc >> cur) && (fm >> mx) && mx > 0) {
-                snap.brightness_pct = static_cast<int>(100.0 * cur / mx);
+                snap.brightness_pct = static_cast<int>(
+                    std::clamp(std::lround(100.0 * static_cast<double>(cur) /
+                                           static_cast<double>(mx)),
+                               0L, 100L));
                 break;
             }
         }
@@ -1186,7 +1654,8 @@ std::vector<InstalledAppInfo> ReadInstalledApps(wxString &detected_manager) {
     wxArrayString out;
 
     // 1. Arch / CachyOS / Manjaro (pacman)
-    if (utils::RunCommand("LC_ALL=C pacman -Qi", out) == 0 && !out.IsEmpty()) {
+    if (fs::is_directory("/var/lib/pacman/local") &&
+        utils::RunCommand("LC_ALL=C pacman -Qi", out) == 0 && !out.IsEmpty()) {
         detected_manager = "pacman";
         InstalledAppInfo cur;
         for (const auto &line : out) {
@@ -1207,6 +1676,7 @@ std::vector<InstalledAppInfo> ReadInstalledApps(wxString &detected_manager) {
                 cur.licenses = line.AfterFirst(':').Trim(true).Trim(false);
             } else if (line.StartsWith("Installed Size ")) {
                 cur.size = line.AfterFirst(':').Trim(true).Trim(false);
+                cur.size_bytes = ParseHumanSizeToBytes(cur.size);
             } else if (line.StartsWith("Install Reason ")) {
                 cur.install_reason = line.AfterFirst(':').Trim(true).Trim(false);
             } else if (line.StartsWith("Depends On ")) {
@@ -1224,10 +1694,11 @@ std::vector<InstalledAppInfo> ReadInstalledApps(wxString &detected_manager) {
         return apps;
     }
 
-    // 2. Debian / Ubuntu / Linux Mint / Pop!_OS (dpkg-query + optional apt-mark)
+    // 2. Debian / Ubuntu / Kali / Linux Mint / Pop!_OS (dpkg-query + optional apt-mark)
+    // Note: dpkg-query -f only expands \t, \n, \r, \\ (NOT octal \037).
     if (utils::RunCommand(
-            "LC_ALL=C dpkg-query -W -f='${db:Status-Abbrev}\\037${Package}\\037${Version}\\037"
-            "${Architecture}\\037${Installed-Size}\\037${Depends}\\037${Homepage}\\037"
+            "LC_ALL=C dpkg-query -W -f='${db:Status-Abbrev}\\t${Package}\\t${Version}\\t"
+            "${Architecture}\\t${Installed-Size}\\t${Depends}\\t${Homepage}\\t"
             "${binary:Summary}\\n'",
             out) == 0 &&
         !out.IsEmpty()) {
@@ -1245,7 +1716,7 @@ std::vector<InstalledAppInfo> ReadInstalledApps(wxString &detected_manager) {
         }
 
         for (const auto &line : out) {
-            wxArrayString cols = wxSplit(line, '\x1f');
+            wxArrayString cols = wxSplit(line, '\t', '\0');
             if (cols.size() < 8) {
                 continue;
             }
@@ -1262,8 +1733,10 @@ std::vector<InstalledAppInfo> ReadInstalledApps(wxString &detected_manager) {
             }
             long long kb = 0;
             if (cols[4].Trim(true).Trim(false).ToLongLong(&kb) && kb > 0) {
-                app.size = utils::FormatBytesFromKiB(kb);
+                app.size_bytes = static_cast<std::uint64_t>(kb) * 1024ULL;
+                app.size = utils::FormatBytes(app.size_bytes);
             } else {
+                app.size_bytes = 0ULL;
                 app.size = "0 B";
             }
             app.depends_on = cols[5].Trim(true).Trim(false);
@@ -1272,6 +1745,9 @@ std::vector<InstalledAppInfo> ReadInstalledApps(wxString &detected_manager) {
             }
             app.url = cols[6].Trim(true).Trim(false);
             app.description = cols[7].Trim(true).Trim(false);
+            for (std::size_t k = 8; k < cols.size(); ++k) {
+                app.description << " " << cols[k].Trim(true).Trim(false);
+            }
             app.licenses = "See /usr/share/doc";
             if (!manual_pkgs.empty()) {
                 app.install_reason = manual_pkgs.contains(app.name.ToStdString())
@@ -1287,14 +1763,15 @@ std::vector<InstalledAppInfo> ReadInstalledApps(wxString &detected_manager) {
     }
 
     // 3. Fedora / RHEL / AlmaLinux / Rocky / openSUSE (rpm)
+    // Note: rpm --qf expands \t and \n (NOT octal \037).
     if (utils::RunCommand(
-            "LC_ALL=C rpm -qa --qf '%{NAME}\\037%{VERSION}-%{RELEASE}\\037%{ARCH}\\037"
-            "%{SIZE}\\037%{LICENSE}\\037%{URL}\\037%{INSTALLTIME:date}\\037%{SUMMARY}\\n'",
+            "LC_ALL=C rpm -qa --qf '%{NAME}\\t%{VERSION}-%{RELEASE}\\t%{ARCH}\\t"
+            "%{SIZE}\\t%{LICENSE}\\t%{URL}\\t%{INSTALLTIME:date}\\t%{SUMMARY}\\n'",
             out) == 0 &&
         !out.IsEmpty()) {
         detected_manager = "rpm";
         for (const auto &line : out) {
-            wxArrayString cols = wxSplit(line, '\x1f');
+            wxArrayString cols = wxSplit(line, '\t', '\0');
             if (cols.size() < 8) {
                 continue;
             }
@@ -1311,11 +1788,18 @@ std::vector<InstalledAppInfo> ReadInstalledApps(wxString &detected_manager) {
             }
             unsigned long long bytes = 0;
             cols[3].Trim(true).Trim(false).ToULongLong(&bytes);
+            app.size_bytes = bytes;
             app.size = utils::FormatBytes(bytes);
             app.licenses = clean_none(cols[4]);
             app.url = clean_none(cols[5]);
             app.install_date = clean_none(cols[6]);
             app.description = clean_none(cols[7]);
+            for (std::size_t k = 8; k < cols.size(); ++k) {
+                const wxString extra = clean_none(cols[k]);
+                if (!extra.IsEmpty()) {
+                    app.description << " " << extra;
+                }
+            }
             app.install_reason = "Installed (rpm)";
             app.source_manager = "rpm";
             apps.push_back(std::move(app));

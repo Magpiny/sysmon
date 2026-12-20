@@ -1,5 +1,6 @@
 #pragma once
 
+#include "responsive_chart_view.hpp"
 #include "telemetry.hpp"
 #include "theme.hpp"
 #include <chartplus/ds/data_point.hpp>
@@ -28,10 +29,12 @@ public:
 private:
     void BuildUi();
     void LoadStaticHardware();
+    void RebuildStorageChart();
     void UpdateLiveMetrics();
 
     telemetry::NetworkSampler m_net_sampler;
     telemetry::CpuSampler m_cpu_sampler;
+    std::vector<telemetry::StorageDeviceInfo> m_cached_drives;
 
     std::deque<double> m_rx_history;
     std::deque<double> m_tx_history;
@@ -43,7 +46,7 @@ private:
     wxChartPlusCtrl *m_net_ctrl{nullptr};
     std::shared_ptr<chartplus::kernel::ChartLine> m_net_chart;
 
-    wxChartPlusCtrl *m_storage_ctrl{nullptr};
+    ResponsiveChartView *m_storage_ctrl{nullptr};
     std::shared_ptr<chartplus::kernel::ChartBarGraph> m_storage_chart;
 
     wxChartPlusCtrl *m_cores_ctrl{nullptr};

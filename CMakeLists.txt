@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(sysmon VERSION 1.1.0 LANGUAGES CXX)
+project(sysmon VERSION 1.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,7 +10,7 @@ option(SYSMON_BUILD_TESTS "Build SysMon unit, filesystem, network, and regressio
 
 # ==============================================================================
 # ChartPlus (libwxchartplus) dependency
-# Uses local sibling checkout if present, otherwise fetches v0.1.9 from GitHub
+# Uses local sibling checkout if present, otherwise fetches v0.2 from GitHub
 # ==============================================================================
 set(CHARTPLUS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(CHARTPLUS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -30,7 +30,7 @@ else()
     FetchContent_Declare(
         chartplus
         GIT_REPOSITORY https://github.com/Magpiny/chartplus.git
-        GIT_TAG v0.1.9
+        GIT_TAG v0.2
         GIT_SHALLOW TRUE
         EXCLUDE_FROM_ALL
     )

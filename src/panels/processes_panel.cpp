@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 
 namespace sysmon::panels {
 
@@ -41,6 +42,16 @@ std::string ToLowerAscii(std::string s) {
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
     return s;
+}
+
+std::vector<std::string> SplitLowerTokens(const std::string &query_raw) {
+    std::vector<std::string> tokens;
+    std::istringstream iss(ToLowerAscii(query_raw));
+    std::string tok;
+    while (iss >> tok) {
+        tokens.push_back(std::move(tok));
+    }
+    return tokens;
 }
 
 std::string ExtractBasename(std::string_view token) {
@@ -136,23 +147,101 @@ wxBitmap MakeFallbackMonogram(const std::string &name, int size_px = kIconSize) 
 
 }  // namespace
 
-ProcessesPanel::ProcessesPanel(wxWindow *parent) : wxPanel(parent, wxID_ANY), m_timer(this) {
+// ============================================================================
+// Virtual Process List Control (O(1) refresh & instant search)
+// ============================================================================
+class VirtualProcessListCtrl final : public wxListCtrl {
+public:
+    VirtualProcessListCtrl(wxWindow *parent, ProcessesPanel *owner)
+        : wxListCtrl(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                     wxLC_REPORT | wxLC_VIRTUAL | wxLC_SINGLE_SEL | wxLC_HRULES | wxBORDER_NONE),
+          m_owner(owner) {
+        UpdateRowAttrs();
+    }
+
+    void UpdateRowAttrs() {
+        const auto &pal = theme::Current();
+        SetBackgroundColour(pal.card_bg);
+        SetForegroundColour(pal.text_primary);
+        m_even_attr.SetTextColour(pal.text_primary);
+        m_even_attr.SetBackgroundColour(pal.card_bg);
+        m_odd_attr.SetTextColour(pal.text_primary);
+        m_odd_attr.SetBackgroundColour(pal.row_alt);
+    }
+
+protected:
+    wxString OnGetItemText(long item, long column) const override {
+        if (!m_owner || item < 0 ||
+            static_cast<std::size_t>(item) >= m_owner->m_filtered_indices.size()) {
+            return {};
+        }
+        const auto &p = m_owner->m_all_procs[m_owner->m_filtered_indices[static_cast<std::size_t>(item)]];
+        switch (column) {
+            case 0: return p.name;
+            case 1: return wxString::Format("%ld", p.pid);
+            case 2: return p.user;
+            case 3: return wxString::Format("%.1f", p.cpu_pct);
+            case 4: return wxString::Format("%.1f", p.ram_pct);
+            case 5: return utils::FormatBytesFromKiB(p.pss_kib);
+            case 6: return p.cpu_time;
+            case 7: return p.command;
+            default: return {};
+        }
+    }
+
+    int OnGetItemImage(long item) const override {
+        if (!m_owner || item < 0 ||
+            static_cast<std::size_t>(item) >= m_owner->m_filtered_indices.size()) {
+            return -1;
+        }
+        auto &p = m_owner->m_all_procs[m_owner->m_filtered_indices[static_cast<std::size_t>(item)]];
+        if (p.icon_index < 0) {
+            p.icon_index = m_owner->ResolveProcessIcon(p.name, p.command);
+        }
+        return p.icon_index;
+    }
+
+    wxListItemAttr *OnGetItemAttr(long item) const override {
+        return (item % 2 == 1) ? &m_odd_attr : &m_even_attr;
+    }
+
+private:
+    ProcessesPanel *m_owner{nullptr};
+    mutable wxListItemAttr m_even_attr;
+    mutable wxListItemAttr m_odd_attr;
+};
+
+ProcessesPanel::ProcessesPanel(wxWindow *parent)
+    : wxPanel(parent, wxID_ANY),
+      m_timer(this),
+      m_warmup_timer(this),
+      m_alive(std::make_shared<std::atomic<bool>>(true)) {
     IndexSystemIcons();
     IndexDesktopEntries();
     BuildUi();
     ApplyTheme();
     RefreshNow();
 
+    Bind(wxEVT_CHAR_HOOK, &ProcessesPanel::OnCharHook, this);
     Bind(wxEVT_TIMER, [this](wxTimerEvent &) {
         if (IsShownOnScreen() && m_auto_refresh->GetValue()) {
             RefreshNow();
         }
     }, m_timer.GetId());
+    Bind(wxEVT_TIMER, [this](wxTimerEvent &) { RefreshNow(); }, m_warmup_timer.GetId());
+
+    // Quick one-shot second sample so real-time delta CPU% populates within 350ms of launch
+    m_warmup_timer.StartOnce(350);
     m_timer.Start(3000);
 }
 
 ProcessesPanel::~ProcessesPanel() {
+    m_warmup_timer.Stop();
     m_timer.Stop();
+    m_alive->store(false, std::memory_order_release);
+    if (m_sample_worker.joinable()) {
+        m_sample_worker.join();
+    }
 }
 
 void ProcessesPanel::IndexSystemIcons() {
@@ -421,59 +510,63 @@ void ProcessesPanel::BuildUi() {
         "See running apps and background tasks, search them, or close unresponsive ones");
     header_row->Add(m_header, 1, wxALIGN_CENTER_VERTICAL);
     m_summary = new wxStaticText(this, wxID_ANY, "Loading...");
-    m_summary->SetFont(theme::FontSection(11));
-    header_row->Add(m_summary, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 16);
-    root->Add(header_row, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 24);
-    root->AddSpacer(14);
+    m_summary->SetFont(theme::FontMono(10));
+    header_row->Add(m_summary, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(16));
+    root->Add(header_row, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(24));
+    root->AddSpacer(FromDIP(16));
 
     // Toolbar
     auto *toolbar = new wxBoxSizer(wxHORIZONTAL);
-    m_search = new wxSearchCtrl(this, wxID_ANY, "", wxDefaultPosition, wxSize(300, -1));
+    m_search = new wxSearchCtrl(this, wxID_ANY, "", wxDefaultPosition, wxSize(FromDIP(320), -1),
+                                wxTE_PROCESS_ENTER);
     m_search->SetFont(theme::FontBody(10));
     m_search->ShowSearchButton(true);
     m_search->ShowCancelButton(true);
-    m_search->SetDescriptiveText("Filter by name, PID, user, or command...");
-    m_search->Bind(wxEVT_TEXT, [this](wxCommandEvent &) { PopulateTable(); });
+    m_search->SetDescriptiveText("Search name, PID, user, cmd (e.g. user:root, pid:1234)...");
+    m_search->Bind(wxEVT_TEXT, [this](wxCommandEvent &) { RebuildFilteredView(); });
+    m_search->Bind(wxEVT_SEARCHCTRL_SEARCH_BTN,
+                   [this](wxCommandEvent &) { RebuildFilteredView(); });
+    m_search->Bind(wxEVT_TEXT_ENTER, [this](wxCommandEvent &) { RebuildFilteredView(); });
     m_search->Bind(wxEVT_SEARCHCTRL_CANCEL_BTN, [this](wxCommandEvent &) {
         m_search->Clear();
-        PopulateTable();
+        RebuildFilteredView();
     });
-    toolbar->Add(m_search, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, 12);
+    toolbar->Add(m_search, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(12));
 
     m_auto_refresh = new wxCheckBox(this, wxID_ANY, "Auto-refresh (3s)");
     m_auto_refresh->SetFont(theme::FontBody(10));
     m_auto_refresh->SetValue(true);
-    toolbar->Add(m_auto_refresh, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 12);
+    toolbar->Add(m_auto_refresh, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(12));
 
     auto *btn_refresh = new wxButton(this, wxID_ANY, "Refresh");
     btn_refresh->SetFont(theme::FontBody(10));
     btn_refresh->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { RefreshNow(); });
-    toolbar->Add(btn_refresh, 0, wxRIGHT, 8);
+    toolbar->Add(btn_refresh, 0, wxRIGHT, FromDIP(8));
 
-    auto *btn_term = new wxButton(this, wxID_ANY, "End Process");
+    auto *btn_term = new wxButton(this, wxID_ANY, "End process");
     btn_term->SetFont(theme::FontBody(10));
     btn_term->Bind(wxEVT_BUTTON,
                    [this](wxCommandEvent &) { SendSignalToSelected(SIGTERM, "terminate"); });
-    toolbar->Add(btn_term, 0, wxRIGHT, 8);
+    toolbar->Add(btn_term, 0, wxRIGHT, FromDIP(8));
 
-    auto *btn_kill = new wxButton(this, wxID_ANY, "Force Kill");
+    auto *btn_kill = new wxButton(this, wxID_ANY, "Force kill");
     btn_kill->SetFont(theme::FontBody(10));
+    theme::StyleDestructiveButton(btn_kill);
     btn_kill->Bind(wxEVT_BUTTON,
                    [this](wxCommandEvent &) { SendSignalToSelected(SIGKILL, "force-kill"); });
-    toolbar->Add(btn_kill, 0, wxRIGHT, 8);
+    toolbar->Add(btn_kill, 0, wxRIGHT, FromDIP(8));
 
     auto *btn_export = new wxButton(this, wxID_ANY, "Export CSV");
     btn_export->SetFont(theme::FontBody(10));
     btn_export->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { ExportCsv(); });
     toolbar->Add(btn_export, 0);
 
-    root->Add(toolbar, 0, wxEXPAND | wxLEFT | wxRIGHT, 24);
-    root->AddSpacer(12);
+    root->Add(toolbar, 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(24));
+    root->AddSpacer(FromDIP(12));
 
     // Table Card
     m_card = new theme::HigCardPanel(this);
-    m_list = new wxListCtrl(m_card, wxID_ANY, wxDefaultPosition, wxDefaultSize,
-                            wxLC_REPORT | wxLC_SINGLE_SEL | wxLC_HRULES | wxBORDER_NONE);
+    m_list = new VirtualProcessListCtrl(m_card, this);
     m_list->SetFont(theme::FontBody(10));
 
     m_icons = new wxImageList(kIconSize, kIconSize, true);
@@ -508,21 +601,81 @@ void ProcessesPanel::ApplyTheme() {
         m_auto_refresh->SetBackgroundColour(p.canvas_bg);
     }
     if (m_list) {
-        m_list->SetBackgroundColour(p.card_bg);
-        m_list->SetForegroundColour(p.text_primary);
-        PopulateTable();
+        m_list->UpdateRowAttrs();
+        m_list->Refresh();
     }
     Refresh(true);
 }
 
-void ProcessesPanel::RefreshNow() {
-    m_all_procs = telemetry::ReadProcessList();
-    PopulateTable();
+void ProcessesPanel::FocusSearch() {
+    if (m_search) {
+        m_search->SetFocus();
+        m_search->SelectAll();
+    }
 }
 
-void ProcessesPanel::SortData() {
-    std::stable_sort(m_filtered_procs.begin(), m_filtered_procs.end(),
-                     [this](const telemetry::ProcessInfo &a, const telemetry::ProcessInfo &b) {
+void ProcessesPanel::OnCharHook(wxKeyEvent &evt) {
+    if (evt.ControlDown() && (evt.GetKeyCode() == 'F' || evt.GetKeyCode() == 'f')) {
+        FocusSearch();
+        return;
+    }
+    if (evt.GetKeyCode() == WXK_ESCAPE && m_search && !m_search->GetValue().IsEmpty()) {
+        m_search->Clear();
+        RebuildFilteredView();
+        return;
+    }
+    evt.Skip();
+}
+
+void ProcessesPanel::RefreshNow() {
+    if (m_sampling.exchange(true)) {
+        return;
+    }
+    if (m_sample_worker.joinable()) {
+        m_sample_worker.join();
+    }
+    auto alive = m_alive;
+    m_sample_worker = std::jthread([this, alive]() {
+        auto snap = m_sampler.Sample();
+
+        // Precompute lowercase search fields off the UI thread (zero allocations while typing)
+        std::vector<ProcessSearchIndex> search_index;
+        search_index.reserve(snap.processes.size());
+        for (const auto &p : snap.processes) {
+            ProcessSearchIndex idx;
+            idx.name_low = ToLowerAscii(p.name.ToStdString());
+            idx.user_low = ToLowerAscii(p.user.ToStdString());
+            idx.cmd_low = ToLowerAscii(p.command.ToStdString());
+            idx.pid_str = std::to_string(p.pid);
+            search_index.push_back(std::move(idx));
+        }
+
+        if (!alive->load(std::memory_order_acquire)) {
+            m_sampling.store(false);
+            return;
+        }
+        CallAfter([this, alive, snap = std::move(snap),
+                   search_index = std::move(search_index)]() mutable {
+            m_sampling.store(false);
+            if (!alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            m_all_procs = std::move(snap.processes);
+            m_search_index = std::move(search_index);
+            m_sys_cpu_pct = snap.system_cpu_pct;
+            m_mem_total_bytes = snap.mem_total_bytes;
+            m_mem_used_bytes = snap.mem_used_bytes;
+            m_mem_used_pct = snap.mem_used_pct;
+            RebuildFilteredView();
+        });
+    });
+}
+
+void ProcessesPanel::SortFilteredIndices() {
+    std::stable_sort(m_filtered_indices.begin(), m_filtered_indices.end(),
+                     [this](std::size_t ia, std::size_t ib) {
+                         const auto &a = m_all_procs[ia];
+                         const auto &b = m_all_procs[ib];
                          int cmp = 0;
                          switch (m_sort_col) {
                              case 0: cmp = a.name.CmpNoCase(b.name); break;
@@ -539,71 +692,113 @@ void ProcessesPanel::SortData() {
                                            : (a.ram_pct > b.ram_pct ? 1 : 0);
                                  break;
                              case 5:
-                                 cmp = (a.rss_kib < b.rss_kib)
+                                 cmp = (a.pss_kib < b.pss_kib)
                                            ? -1
-                                           : (a.rss_kib > b.rss_kib ? 1 : 0);
+                                           : (a.pss_kib > b.pss_kib ? 1 : 0);
                                  break;
-                             case 6: cmp = a.cpu_time.Cmp(b.cpu_time); break;
+                             case 6:
+                                 cmp = (a.cpu_time_seconds < b.cpu_time_seconds)
+                                           ? -1
+                                           : (a.cpu_time_seconds > b.cpu_time_seconds ? 1 : 0);
+                                 break;
                              case 7: cmp = a.command.CmpNoCase(b.command); break;
                              default: break;
+                         }
+                         if (cmp == 0) {
+                             // Deterministic tie-breaker by PID so rows never jitter
+                             cmp = (a.pid < b.pid) ? -1 : (a.pid > b.pid ? 1 : 0);
+                             return cmp < 0;
                          }
                          return m_sort_asc ? (cmp < 0) : (cmp > 0);
                      });
 }
 
-void ProcessesPanel::PopulateTable() {
-    const auto &pal = theme::Current();
+void ProcessesPanel::RebuildFilteredView() {
     long selected_pid = -1;
     const long sel = m_list->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
-    if (sel >= 0 && static_cast<std::size_t>(sel) < m_filtered_procs.size()) {
-        selected_pid = m_filtered_procs[static_cast<std::size_t>(sel)].pid;
+    if (sel >= 0 && static_cast<std::size_t>(sel) < m_filtered_indices.size()) {
+        selected_pid = m_all_procs[m_filtered_indices[static_cast<std::size_t>(sel)]].pid;
     }
 
-    const wxString query = m_search->GetValue().Lower().Trim(true).Trim(false);
-    m_filtered_procs.clear();
-    m_filtered_procs.reserve(m_all_procs.size());
+    const std::vector<std::string> tokens = SplitLowerTokens(m_search->GetValue().ToStdString());
+    m_filtered_indices.clear();
+    m_filtered_indices.reserve(m_all_procs.size());
 
-    double sum_cpu = 0.0;
-    long long sum_rss = 0;
-    for (const auto &p : m_all_procs) {
-        sum_cpu += p.cpu_pct;
-        sum_rss += p.rss_kib;
-        if (query.IsEmpty() || p.name.Lower().Contains(query) || p.user.Lower().Contains(query) ||
-            p.command.Lower().Contains(query) || wxString::Format("%ld", p.pid).Contains(query)) {
-            m_filtered_procs.push_back(p);
+    double matched_cpu = 0.0;
+    for (std::size_t i = 0; i < m_all_procs.size(); ++i) {
+        const auto &idx = m_search_index[i];
+        bool match = true;
+        for (const auto &tok : tokens) {
+            if (tok.rfind("pid:", 0) == 0) {
+                const std::string_view val(tok.data() + 4, tok.size() - 4);
+                if (!val.empty() && idx.pid_str.find(val) == std::string::npos) {
+                    match = false;
+                    break;
+                }
+            } else if (tok.rfind("user:", 0) == 0) {
+                const std::string_view val(tok.data() + 5, tok.size() - 5);
+                if (!val.empty() && idx.user_low.find(val) == std::string::npos) {
+                    match = false;
+                    break;
+                }
+            } else if (tok.rfind("name:", 0) == 0) {
+                const std::string_view val(tok.data() + 5, tok.size() - 5);
+                if (!val.empty() && idx.name_low.find(val) == std::string::npos) {
+                    match = false;
+                    break;
+                }
+            } else if (tok.rfind("cmd:", 0) == 0) {
+                const std::string_view val(tok.data() + 4, tok.size() - 4);
+                if (!val.empty() && idx.cmd_low.find(val) == std::string::npos) {
+                    match = false;
+                    break;
+                }
+            } else {
+                if (idx.name_low.find(tok) == std::string::npos &&
+                    idx.user_low.find(tok) == std::string::npos &&
+                    idx.cmd_low.find(tok) == std::string::npos &&
+                    idx.pid_str.find(tok) == std::string::npos) {
+                    match = false;
+                    break;
+                }
+            }
+        }
+        if (match) {
+            matched_cpu += m_all_procs[i].cpu_pct;
+            m_filtered_indices.push_back(i);
         }
     }
 
-    SortData();
+    SortFilteredIndices();
 
-    m_list->Freeze();
-    m_list->DeleteAllItems();
-    long restore_idx = -1;
-    for (std::size_t i = 0; i < m_filtered_procs.size(); ++i) {
-        const auto &p = m_filtered_procs[i];
-        const int icon_idx = ResolveProcessIcon(p.name, p.command);
-        const long row = m_list->InsertItem(static_cast<long>(i), p.name, icon_idx);
-        m_list->SetItem(row, 1, wxString::Format("%ld", p.pid));
-        m_list->SetItem(row, 2, p.user);
-        m_list->SetItem(row, 3, wxString::Format("%.1f", p.cpu_pct));
-        m_list->SetItem(row, 4, wxString::Format("%.1f", p.ram_pct));
-        m_list->SetItem(row, 5, utils::FormatBytesFromKiB(p.rss_kib));
-        m_list->SetItem(row, 6, p.cpu_time);
-        m_list->SetItem(row, 7, p.command);
-        m_list->SetItemTextColour(row, pal.text_primary);
-        m_list->SetItemBackgroundColour(row, (i % 2 == 1) ? pal.row_alt : pal.card_bg);
-        if (p.pid == selected_pid) {
-            restore_idx = row;
+    m_list->SetItemCount(static_cast<long>(m_filtered_indices.size()));
+
+    if (sel >= 0 && sel < static_cast<long>(m_filtered_indices.size())) {
+        m_list->SetItemState(sel, 0, wxLIST_STATE_SELECTED);
+    }
+    if (selected_pid > 0) {
+        for (std::size_t i = 0; i < m_filtered_indices.size(); ++i) {
+            if (m_all_procs[m_filtered_indices[i]].pid == selected_pid) {
+                m_list->SetItemState(static_cast<long>(i), wxLIST_STATE_SELECTED,
+                                     wxLIST_STATE_SELECTED);
+                break;
+            }
         }
     }
-    if (restore_idx >= 0) {
-        m_list->SetItemState(restore_idx, wxLIST_STATE_SELECTED, wxLIST_STATE_SELECTED);
-    }
-    m_list->Thaw();
+    m_list->Refresh();
 
-    m_summary->SetLabel(wxString::Format("%zu / %zu tasks  |  CPU sum: %.1f%%  |  RSS: %s",
-                                         m_filtered_procs.size(), m_all_procs.size(), sum_cpu,
-                                         utils::FormatBytesFromKiB(sum_rss)));
+    if (tokens.empty()) {
+        m_summary->SetLabel(wxString::Format(
+            "%zu tasks  |  CPU: %.1f%%  |  RAM: %s / %s (%.1f%%)", m_all_procs.size(),
+            m_sys_cpu_pct, utils::FormatBytes(m_mem_used_bytes),
+            utils::FormatBytes(m_mem_total_bytes), m_mem_used_pct));
+    } else {
+        m_summary->SetLabel(wxString::Format(
+            "%zu / %zu tasks  |  Matched CPU: %.1f%%  |  RAM: %s / %s (%.1f%%)",
+            m_filtered_indices.size(), m_all_procs.size(), std::clamp(matched_cpu, 0.0, 100.0),
+            utils::FormatBytes(m_mem_used_bytes), utils::FormatBytes(m_mem_total_bytes),
+            m_mem_used_pct));
+    }
 }
 
 void ProcessesPanel::OnColumnClick(wxListEvent &evt) {
@@ -614,16 +809,16 @@ void ProcessesPanel::OnColumnClick(wxListEvent &evt) {
         m_sort_col = col;
         m_sort_asc = (col == 0 || col == 2 || col == 7);
     }
-    PopulateTable();
+    RebuildFilteredView();
 }
 
 void ProcessesPanel::SendSignalToSelected(int sig, const wxString &action_label) {
     const long sel = m_list->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
-    if (sel < 0 || static_cast<std::size_t>(sel) >= m_filtered_procs.size()) {
+    if (sel < 0 || static_cast<std::size_t>(sel) >= m_filtered_indices.size()) {
         wxMessageBox("Select a process first.", "SysMon", wxOK | wxICON_INFORMATION, this);
         return;
     }
-    const auto &proc = m_filtered_procs[static_cast<std::size_t>(sel)];
+    const auto &proc = m_all_procs[m_filtered_indices[static_cast<std::size_t>(sel)]];
     const int confirm = wxMessageBox(
         wxString::Format("Are you sure you want to %s '%s' (PID %ld)?", action_label, proc.name,
                          proc.pid),
@@ -641,21 +836,26 @@ void ProcessesPanel::SendSignalToSelected(int sig, const wxString &action_label)
 
 void ProcessesPanel::ShowSelectedDetails() {
     const long sel = m_list->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
-    if (sel < 0 || static_cast<std::size_t>(sel) >= m_filtered_procs.size()) {
+    if (sel < 0 || static_cast<std::size_t>(sel) >= m_filtered_indices.size()) {
         return;
     }
-    const auto &p = m_filtered_procs[static_cast<std::size_t>(sel)];
+    const auto &p = m_all_procs[m_filtered_indices[static_cast<std::size_t>(sel)]];
     const wxString dot = wxString::FromUTF8("  \xE2\x80\xA2  ");
     const wxString subtitle = wxString::Format("PID %ld", p.pid) + dot + "User: " + p.user + dot +
-                              utils::FormatBytesFromKiB(p.rss_kib);
+                              utils::FormatBytesFromKiB(p.pss_kib);
 
     const std::vector<theme::DetailRow> rows = {
         {"Process ID", wxString::Format("%ld", p.pid), false},
         {"User", p.user, false},
-        {"CPU Usage", wxString::Format("%.1f%%", p.cpu_pct), false},
-        {"Memory Usage",
-         wxString::Format("%.1f%% (%s)", p.ram_pct, utils::FormatBytesFromKiB(p.rss_kib)), false},
-        {"CPU Time", p.cpu_time, false},
+        {"CPU usage", wxString::Format("%.1f%%", p.cpu_pct), false},
+        {p.has_pss ? "Memory (PSS)" : "Memory (Private est.)",
+         wxString::Format("%.1f%% (%s)", p.ram_pct, utils::FormatBytesFromKiB(p.pss_kib)), false},
+        {"Resident (RSS)", utils::FormatBytesFromKiB(p.rss_kib), false},
+        {"Private (USS) / Shared",
+         wxString::Format("%s private  /  %s shared", utils::FormatBytesFromKiB(p.private_kib),
+                          utils::FormatBytesFromKiB(p.shared_kib)),
+         false},
+        {"CPU time", p.cpu_time, false},
     };
     const std::vector<theme::DetailBlock> blocks = {
         {"Command Line", p.command, true},
@@ -672,10 +872,10 @@ void ProcessesPanel::OnItemActivated(wxListEvent &) {
 
 void ProcessesPanel::OnContextMenu(wxContextMenuEvent &) {
     const long sel = m_list->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
-    if (sel < 0 || static_cast<std::size_t>(sel) >= m_filtered_procs.size()) {
+    if (sel < 0 || static_cast<std::size_t>(sel) >= m_filtered_indices.size()) {
         return;
     }
-    const auto &p = m_filtered_procs[static_cast<std::size_t>(sel)];
+    const auto &p = m_all_procs[m_filtered_indices[static_cast<std::size_t>(sel)]];
 
     wxMenu menu;
     menu.Append(ID_CTX_DETAILS, "Process Details");
@@ -724,13 +924,15 @@ void ProcessesPanel::ExportCsv() {
         wxMessageBox("Could not write CSV file.", "SysMon", wxOK | wxICON_ERROR, this);
         return;
     }
-    out << "Name,PID,User,CPU_Pct,RAM_Pct,RSS_KiB,CPU_Time,Command\n";
-    for (const auto &p : m_filtered_procs) {
+    out << "Name,PID,User,CPU_Pct,RAM_Pct,PSS_KiB,RSS_KiB,Private_KiB,Shared_KiB,CPU_Time,Command\n";
+    for (const std::size_t idx : m_filtered_indices) {
+        const auto &p = m_all_procs[idx];
         std::string cmd = p.command.ToStdString();
         std::replace(cmd.begin(), cmd.end(), '"', '\'');
         out << '"' << p.name.ToStdString() << "\"," << p.pid << ",\"" << p.user.ToStdString()
-            << "\"," << p.cpu_pct << ',' << p.ram_pct << ',' << p.rss_kib << ",\""
-            << p.cpu_time.ToStdString() << "\",\"" << cmd << "\"\n";
+            << "\"," << p.cpu_pct << ',' << p.ram_pct << ',' << p.pss_kib << ',' << p.rss_kib
+            << ',' << p.private_kib << ',' << p.shared_kib << ",\"" << p.cpu_time.ToStdString()
+            << "\",\"" << cmd << "\"\n";
     }
 }
 

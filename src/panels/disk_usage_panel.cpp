@@ -740,38 +740,40 @@ void DiskUsagePanel::BuildUi() {
 
     // Toolbar
     auto *toolbar = new wxBoxSizer(wxHORIZONTAL);
-    m_mount_lbl = new wxStaticText(this, wxID_ANY, "Partition:");
+    m_mount_lbl = new wxStaticText(this, wxID_ANY, "Partition");
     m_mount_lbl->SetFont(theme::FontBody(10));
-    toolbar->Add(m_mount_lbl, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+    toolbar->Add(m_mount_lbl, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
 
-    m_mount_choice = new wxChoice(this, wxID_ANY, wxDefaultPosition, wxSize(280, -1));
+    m_mount_choice = new wxChoice(this, wxID_ANY, wxDefaultPosition, wxSize(FromDIP(280), -1));
     m_mount_choice->SetFont(theme::FontBody(10));
     m_mount_choice->Bind(wxEVT_CHOICE, &DiskUsagePanel::OnMountSelected, this);
-    toolbar->Add(m_mount_choice, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, 10);
+    toolbar->Add(m_mount_choice, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(12));
 
-    auto *btn_browse = new wxButton(this, wxID_ANY, "Browse Folder...");
+    auto *btn_browse = new wxButton(this, wxID_ANY, "Browse folder");
     btn_browse->SetFont(theme::FontBody(10));
     btn_browse->Bind(wxEVT_BUTTON, &DiskUsagePanel::OnBrowseFolder, this);
-    toolbar->Add(btn_browse, 0, wxRIGHT, 8);
+    toolbar->Add(btn_browse, 0, wxRIGHT, FromDIP(8));
 
     m_btn_up = new wxButton(this, wxID_ANY, "Up");
     m_btn_up->SetFont(theme::FontBody(10));
     m_btn_up->Bind(wxEVT_BUTTON, &DiskUsagePanel::OnUpFolder, this);
-    toolbar->Add(m_btn_up, 0, wxRIGHT, 8);
+    toolbar->Add(m_btn_up, 0, wxRIGHT, FromDIP(8));
 
     m_btn_rescan = new wxButton(this, wxID_ANY, "Rescan");
     m_btn_rescan->SetFont(theme::FontBody(10));
+    theme::StylePrimaryButton(m_btn_rescan);
     m_btn_rescan->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { RefreshNow(); });
-    toolbar->Add(m_btn_rescan, 0, wxRIGHT, 8);
+    toolbar->Add(m_btn_rescan, 0, wxRIGHT, FromDIP(8));
 
     m_btn_cancel = new wxButton(this, wxID_ANY, "Cancel");
     m_btn_cancel->SetFont(theme::FontBody(10));
+    theme::StyleDestructiveButton(m_btn_cancel);
     m_btn_cancel->Enable(false);
     m_btn_cancel->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { CancelActiveScan(); });
     toolbar->Add(m_btn_cancel, 0);
 
-    root->Add(toolbar, 0, wxEXPAND | wxLEFT | wxRIGHT, 24);
-    root->AddSpacer(14);
+    root->Add(toolbar, 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(24));
+    root->AddSpacer(FromDIP(16));
 
     // Responsive Split: Left Interactive Sunburst Card (60%) + Right Breakdown Card (40%)
     auto *split = new wxBoxSizer(wxHORIZONTAL);

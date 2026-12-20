@@ -82,6 +82,13 @@ SYSMON_TEST(TelemetryCpuAndMemory) {
     EXPECT_TRUE(mem.total_bytes > 0);
     EXPECT_GE(mem.used_pct, 0.0);
     EXPECT_LE(mem.used_pct, 100.0);
+
+    // Exact non-overlapping memory partition used by the Memory donut chart
+    const std::uint64_t free_part = std::min(mem.free_bytes, mem.available_bytes);
+    const std::uint64_t reclaimable_cached =
+        mem.available_bytes > free_part ? (mem.available_bytes - free_part) : 0ULL;
+    EXPECT_EQ(mem.used_bytes + reclaimable_cached + free_part, mem.total_bytes);
+    EXPECT_GE(telemetry::ReadUptimeSeconds(), 0L);
 }
 
 SYSMON_TEST(TelemetryOsSnapshot) {

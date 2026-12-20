@@ -17,7 +17,7 @@ namespace {
 std::shared_ptr<chartplus::kernel::ChartPie> MakeDoughnutChart(const std::string &center_sub) {
     chartplus::kernel::ChartConfig cfg;
     cfg.m_theme_preset = theme::Current().chart_preset;
-    cfg.m_show_legend = true;
+    cfg.m_show_legend = false;  // Rendered by ResponsiveChartView with exact text metrics
     cfg.m_show_grid = false;
     cfg.m_highlight_zero_origin = false;
 
@@ -49,13 +49,21 @@ SystemInfoPanel::SystemInfoPanel(wxWindow *parent)
     ApplyTheme();
 
     UpdateOsStaticInfo();
-    UpdateFastMetrics();
+    UpdateFastMetrics(true);
     UpdateDiskMetrics();
-    UpdatePowerMetrics();
+    UpdatePowerMetrics(true);
 
-    Bind(wxEVT_TIMER, [this](wxTimerEvent &) { UpdateFastMetrics(); }, m_fast_timer.GetId());
-    Bind(wxEVT_TIMER, [this](wxTimerEvent &) { UpdatePowerMetrics(); }, m_power_timer.GetId());
-    Bind(wxEVT_TIMER, [this](wxTimerEvent &) { UpdateDiskMetrics(); }, m_disk_timer.GetId());
+    Bind(wxEVT_TIMER, [this](wxTimerEvent &) { UpdateFastMetrics(false); }, m_fast_timer.GetId());
+    Bind(wxEVT_TIMER, [this](wxTimerEvent &) {
+        if (IsShownOnScreen()) {
+            UpdatePowerMetrics(false);
+        }
+    }, m_power_timer.GetId());
+    Bind(wxEVT_TIMER, [this](wxTimerEvent &) {
+        if (IsShownOnScreen()) {
+            UpdateDiskMetrics();
+        }
+    }, m_disk_timer.GetId());
 
     m_fast_timer.Start(1000);
     m_power_timer.Start(5000);
@@ -89,47 +97,47 @@ void SystemInfoPanel::BuildUi() {
     auto *cpu_card = new theme::HigCardPanel(m_scroll, "Processor", "Real-time CPU utilization");
     m_cards.push_back(cpu_card);
     m_cpu_chart = MakeDoughnutChart("CPU");
-    m_cpu_ctrl = new wxChartPlusCtrl(cpu_card, wxID_ANY, wxDefaultPosition, wxSize(180, 210),
-                                     wxCP_DEFAULT_STYLE);
-    m_cpu_ctrl->SetMinSize(wxSize(160, 180));
+    m_cpu_ctrl = new ResponsiveChartView(cpu_card, wxID_ANY, wxDefaultPosition, wxSize(180, 220),
+                                         1.50, 11.0, 28.0);
+    m_cpu_ctrl->SetMinSize(wxSize(160, 190));
     m_cpu_ctrl->SetChart(m_cpu_chart);
     m_cpu_detail = new wxStaticText(cpu_card, wxID_ANY, "Sampling CPU...");
     m_cpu_detail->SetFont(theme::FontBody(10));
-    cpu_card->Body()->Add(m_cpu_ctrl, 1, wxEXPAND | wxBOTTOM, 10);
+    cpu_card->Body()->Add(m_cpu_ctrl, 1, wxEXPAND | wxBOTTOM, FromDIP(12));
     cpu_card->Body()->Add(m_cpu_detail, 0, wxEXPAND);
-    top_row->Add(cpu_card, 1, wxEXPAND | wxRIGHT, 14);
+    top_row->Add(cpu_card, 1, wxEXPAND | wxRIGHT, FromDIP(16));
 
     // Memory Card
     auto *mem_card = new theme::HigCardPanel(m_scroll, "Memory", "Active, cached & swap usage");
     m_cards.push_back(mem_card);
     m_mem_chart = MakeDoughnutChart("RAM");
-    m_mem_ctrl = new wxChartPlusCtrl(mem_card, wxID_ANY, wxDefaultPosition, wxSize(180, 210),
-                                     wxCP_DEFAULT_STYLE);
-    m_mem_ctrl->SetMinSize(wxSize(160, 180));
+    m_mem_ctrl = new ResponsiveChartView(mem_card, wxID_ANY, wxDefaultPosition, wxSize(180, 220),
+                                         1.50, 11.0, 28.0);
+    m_mem_ctrl->SetMinSize(wxSize(160, 190));
     m_mem_ctrl->SetChart(m_mem_chart);
     m_mem_detail = new wxStaticText(mem_card, wxID_ANY, "Reading memory...");
     m_mem_detail->SetFont(theme::FontBody(10));
-    mem_card->Body()->Add(m_mem_ctrl, 1, wxEXPAND | wxBOTTOM, 10);
+    mem_card->Body()->Add(m_mem_ctrl, 1, wxEXPAND | wxBOTTOM, FromDIP(12));
     mem_card->Body()->Add(m_mem_detail, 0, wxEXPAND);
-    top_row->Add(mem_card, 1, wxEXPAND | wxRIGHT, 14);
+    top_row->Add(mem_card, 1, wxEXPAND | wxRIGHT, FromDIP(16));
 
     // Primary Disk Card
     auto *disk_card =
         new theme::HigCardPanel(m_scroll, "Primary Storage", "Whole drive capacity & usage");
     m_cards.push_back(disk_card);
     m_disk_chart = MakeDoughnutChart("DISK");
-    m_disk_ctrl = new wxChartPlusCtrl(disk_card, wxID_ANY, wxDefaultPosition, wxSize(180, 210),
-                                      wxCP_DEFAULT_STYLE);
-    m_disk_ctrl->SetMinSize(wxSize(160, 180));
+    m_disk_ctrl = new ResponsiveChartView(disk_card, wxID_ANY, wxDefaultPosition, wxSize(180, 220),
+                                          1.50, 11.0, 28.0);
+    m_disk_ctrl->SetMinSize(wxSize(160, 190));
     m_disk_ctrl->SetChart(m_disk_chart);
     m_disk_detail = new wxStaticText(disk_card, wxID_ANY, "Scanning primary disk...");
     m_disk_detail->SetFont(theme::FontBody(10));
-    disk_card->Body()->Add(m_disk_ctrl, 1, wxEXPAND | wxBOTTOM, 10);
+    disk_card->Body()->Add(m_disk_ctrl, 1, wxEXPAND | wxBOTTOM, FromDIP(12));
     disk_card->Body()->Add(m_disk_detail, 0, wxEXPAND);
     top_row->Add(disk_card, 1, wxEXPAND);
 
-    content->Add(top_row, 3, wxEXPAND | wxLEFT | wxRIGHT, 24);
-    content->AddSpacer(16);
+    content->Add(top_row, 3, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(24));
+    content->AddSpacer(FromDIP(16));
 
     // Bottom Row: OS Card + Battery/Power Card
     auto *bottom_row = new wxBoxSizer(wxHORIZONTAL);
@@ -202,7 +210,7 @@ void SystemInfoPanel::BuildUi() {
     {
         chartplus::kernel::ChartConfig cfg;
         cfg.m_theme_preset = theme::Current().chart_preset;
-        cfg.m_show_legend = true;
+        cfg.m_show_legend = false;  // Rendered by ResponsiveChartView with exact text metrics
         cfg.m_show_grid = true;
         cfg.m_x_axis_title = "Percent (%)";
         chartplus::kernel::BarGraphOptions opts;
@@ -212,9 +220,9 @@ void SystemInfoPanel::BuildUi() {
         opts.m_category_fill_ratio = 0.72;
         m_bat_chart = std::make_shared<chartplus::kernel::ChartBarGraph>(cfg, opts);
     }
-    m_bat_ctrl = new wxChartPlusCtrl(bat_card, wxID_ANY, wxDefaultPosition, wxSize(220, 145),
-                                     wxCP_DEFAULT_STYLE);
-    m_bat_ctrl->SetMinSize(wxSize(180, 130));
+    m_bat_ctrl = new ResponsiveChartView(bat_card, wxID_ANY, wxDefaultPosition, wxSize(220, 160),
+                                         1.40, 10.5, 22.0);
+    m_bat_ctrl->SetMinSize(wxSize(180, 145));
     m_bat_ctrl->SetChart(m_bat_chart);
     m_bat_detail = new wxStaticText(bat_card, wxID_ANY, "Inspecting power supply...");
     m_bat_detail->SetFont(theme::FontBody(10));
@@ -245,7 +253,7 @@ void SystemInfoPanel::ApplyTheme() {
     if (m_uptime_detail) m_uptime_detail->SetForegroundColour(p.text_secondary);
     if (m_bat_detail) m_bat_detail->SetForegroundColour(p.text_secondary);
 
-    auto update_chart_theme = [&](auto &chart, wxChartPlusCtrl *ctrl) {
+    auto update_chart_theme = [&](auto &chart, ResponsiveChartView *ctrl) {
         if (!chart || !ctrl) return;
         auto cfg = chart->GetConfig();
         cfg.m_theme_preset = p.chart_preset;
@@ -257,7 +265,7 @@ void SystemInfoPanel::ApplyTheme() {
     update_chart_theme(m_disk_chart, m_disk_ctrl);
     update_chart_theme(m_bat_chart, m_bat_ctrl);
 
-    UpdateFastMetrics();
+    UpdateFastMetrics(true);
     UpdateDiskMetrics();
     if (m_os_logo_panel) {
         m_os_logo_panel->Refresh(false);
@@ -267,9 +275,9 @@ void SystemInfoPanel::ApplyTheme() {
 
 void SystemInfoPanel::RefreshNow() {
     UpdateOsStaticInfo();
-    UpdateFastMetrics();
+    UpdateFastMetrics(true);
     UpdateDiskMetrics();
-    UpdatePowerMetrics();
+    UpdatePowerMetrics(true);
 }
 
 void SystemInfoPanel::UpdateOsStaticInfo() {
@@ -291,12 +299,20 @@ void SystemInfoPanel::UpdateOsStaticInfo() {
     }
 }
 
-void SystemInfoPanel::UpdateFastMetrics() {
+void SystemInfoPanel::UpdateFastMetrics(bool force_ui) {
     const auto &p = theme::Current();
 
-    // 1. CPU
+    // 1. Always sample CPU & Memory so the sidebar footer stays live
     const auto cpu = m_cpu_sampler.Sample();
     m_last_cpu_pct = cpu.total_usage_pct;
+
+    const auto mem = telemetry::ReadMemorySnapshot();
+    m_last_mem_pct = mem.used_pct;
+
+    if (!force_ui && !IsShownOnScreen()) {
+        return;
+    }
+
     const double used_cpu = std::clamp(cpu.total_usage_pct, 0.0, 100.0);
     const double idle_cpu = std::max(0.01, 100.0 - used_cpu);
 
@@ -306,6 +322,7 @@ void SystemInfoPanel::UpdateFastMetrics() {
     }};
     (void)m_cpu_chart->SetSlices(cpu_slices);
     m_cpu_chart->SetCenterLabels(FormatPct(used_cpu), "CPU");
+    m_cpu_ctrl->SetLegendItems({{"Active", theme::kChartCpu}, {"Idle", p.chart_track}});
     m_cpu_ctrl->RefreshChart();
 
     wxString cpu_text;
@@ -315,13 +332,16 @@ void SystemInfoPanel::UpdateFastMetrics() {
              << "Load Avg: " << wxString::FromUTF8(cpu.load_avg);
     m_cpu_detail->SetLabel(cpu_text);
 
-    // 2. Memory
-    const auto mem = telemetry::ReadMemorySnapshot();
-    m_last_mem_pct = mem.used_pct;
+    // 2. Memory — exact non-overlapping partition of MemTotal:
+    //    used_bytes + reclaimable_cached_bytes + free_bytes == total_bytes
+    //    so the Used slice's arc sweep matches the center used_pct exactly.
     const double gb = 1024.0 * 1024.0 * 1024.0;
+    const std::uint64_t free_part = std::min(mem.free_bytes, mem.available_bytes);
+    const std::uint64_t reclaimable_cached =
+        mem.available_bytes > free_part ? (mem.available_bytes - free_part) : 0ULL;
     const double used_gb = std::max(0.01, static_cast<double>(mem.used_bytes) / gb);
-    const double cached_gb = std::max(0.01, static_cast<double>(mem.cached_bytes) / gb);
-    const double free_gb = std::max(0.01, static_cast<double>(mem.free_bytes) / gb);
+    const double cached_gb = std::max(0.01, static_cast<double>(reclaimable_cached) / gb);
+    const double free_gb = std::max(0.01, static_cast<double>(free_part) / gb);
 
     std::array<chartplus::kernel::PieSliceSpec, 3> mem_slices = {{
         {"Used", used_gb, theme::kChartRamUsed, false, true},
@@ -330,6 +350,9 @@ void SystemInfoPanel::UpdateFastMetrics() {
     }};
     (void)m_mem_chart->SetSlices(mem_slices);
     m_mem_chart->SetCenterLabels(FormatPct(mem.used_pct), "RAM");
+    m_mem_ctrl->SetLegendItems({{"Used", theme::kChartRamUsed},
+                                {"Cached", theme::kChartRamCached},
+                                {"Free", p.chart_track}});
     m_mem_ctrl->RefreshChart();
 
     wxString mem_text;
@@ -341,11 +364,11 @@ void SystemInfoPanel::UpdateFastMetrics() {
              << utils::FormatBytes(mem.swap_total_bytes);
     m_mem_detail->SetLabel(mem_text);
 
-    // 3. Uptime & Clock
-    const auto os = telemetry::ReadOsSnapshot();
+    // 3. Uptime & Clock (lightweight sysinfo() syscall, no /etc/os-release re-parse)
+    const long uptime_secs = telemetry::ReadUptimeSeconds();
     const wxDateTime now = wxDateTime::Now();
     wxString up_text;
-    up_text << "Uptime:        " << utils::FormatUptime(os.uptime_seconds) << "\n"
+    up_text << "Uptime:        " << utils::FormatUptime(uptime_secs) << "\n"
             << "Local Time:    " << now.Format("%a %b %d, %Y  %H:%M:%S");
     m_uptime_detail->SetLabel(up_text);
 }
@@ -362,6 +385,7 @@ void SystemInfoPanel::UpdateDiskMetrics() {
     }};
     (void)m_disk_chart->SetSlices(disk_slices);
     m_disk_chart->SetCenterLabels(FormatPct(disk.used_pct), "DISK");
+    m_disk_ctrl->SetLegendItems({{"Used", theme::kChartDiskUsed}, {"Free", p.chart_track}});
     m_disk_ctrl->RefreshChart();
 
     const std::string device_label =
@@ -375,8 +399,10 @@ void SystemInfoPanel::UpdateDiskMetrics() {
     m_disk_detail->SetLabel(disk_text);
 }
 
-void SystemInfoPanel::UpdatePowerMetrics() {
-    const auto bat = telemetry::ReadBatterySnapshot(true);
+void SystemInfoPanel::UpdatePowerMetrics(bool query_upower) {
+    const bool allow_upower = query_upower || !m_power_upower_probed;
+    m_power_upower_probed = true;
+    const auto bat = telemetry::ReadBatterySnapshot(allow_upower);
     if (!bat.present) {
         m_bat_ctrl->Hide();
         m_bat_detail->SetLabel(
@@ -406,6 +432,8 @@ void SystemInfoPanel::UpdatePowerMetrics() {
     health_spec.m_values = {0.0, static_cast<double>(health_pct)};
     (void)m_bat_chart->AddSeries(std::move(health_spec));
 
+    m_bat_ctrl->SetLegendItems({{"Charge", theme::BatteryChargeColor(charge_pct)},
+                                {"Health", theme::BatteryHealthColor(health_pct)}});
     m_bat_ctrl->RefreshChart();
 
     wxString text;

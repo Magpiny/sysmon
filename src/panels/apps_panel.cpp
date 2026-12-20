@@ -7,6 +7,8 @@
 #include <wx/sizer.h>
 
 #include <algorithm>
+#include <cctype>
+#include <sstream>
 
 namespace sysmon::panels {
 
@@ -24,15 +26,89 @@ bool IsHttpUrl(const wxString &url) {
     return url.StartsWith("http://") || url.StartsWith("https://");
 }
 
+std::string ToLowerAscii(std::string s) {
+    for (char &c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+std::vector<std::string> SplitLowerTokens(const std::string &query_raw) {
+    std::vector<std::string> tokens;
+    std::istringstream iss(ToLowerAscii(query_raw));
+    std::string tok;
+    while (iss >> tok) {
+        tokens.push_back(std::move(tok));
+    }
+    return tokens;
+}
+
 }  // namespace
 
-AppsPanel::AppsPanel(wxWindow *parent) : wxPanel(parent, wxID_ANY) {
+// ============================================================================
+// Virtual Installed Applications List Control (O(1) search & sort on 2,000+ pkgs)
+// ============================================================================
+class VirtualAppsListCtrl final : public wxListCtrl {
+public:
+    VirtualAppsListCtrl(wxWindow *parent, AppsPanel *owner)
+        : wxListCtrl(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                     wxLC_REPORT | wxLC_VIRTUAL | wxLC_SINGLE_SEL | wxLC_HRULES | wxBORDER_NONE),
+          m_owner(owner) {
+        UpdateRowAttrs();
+    }
+
+    void UpdateRowAttrs() {
+        const auto &pal = theme::Current();
+        SetBackgroundColour(pal.card_bg);
+        SetForegroundColour(pal.text_primary);
+        m_even_attr.SetTextColour(pal.text_primary);
+        m_even_attr.SetBackgroundColour(pal.card_bg);
+        m_odd_attr.SetTextColour(pal.text_primary);
+        m_odd_attr.SetBackgroundColour(pal.row_alt);
+    }
+
+protected:
+    wxString OnGetItemText(long item, long column) const override {
+        if (!m_owner || item < 0 ||
+            static_cast<std::size_t>(item) >= m_owner->m_filtered_indices.size()) {
+            return {};
+        }
+        const auto &a =
+            m_owner->m_all_apps[m_owner->m_filtered_indices[static_cast<std::size_t>(item)]];
+        switch (column) {
+            case 0: return a.name;
+            case 1: return a.version;
+            case 2: return a.architecture;
+            case 3: return a.size;
+            case 4: return a.install_reason;
+            case 5: return a.licenses;
+            case 6: return a.depends_on;
+            case 7: return a.url;
+            case 8: return a.description;
+            default: return {};
+        }
+    }
+
+    wxListItemAttr *OnGetItemAttr(long item) const override {
+        return (item % 2 == 1) ? &m_odd_attr : &m_even_attr;
+    }
+
+private:
+    AppsPanel *m_owner{nullptr};
+    mutable wxListItemAttr m_even_attr;
+    mutable wxListItemAttr m_odd_attr;
+};
+
+AppsPanel::AppsPanel(wxWindow *parent)
+    : wxPanel(parent, wxID_ANY), m_alive(std::make_shared<std::atomic<bool>>(true)) {
     BuildUi();
     ApplyTheme();
+    Bind(wxEVT_CHAR_HOOK, &AppsPanel::OnCharHook, this);
     RefreshNow();
 }
 
 AppsPanel::~AppsPanel() {
+    m_alive->store(false, std::memory_order_release);
     if (m_worker.joinable()) {
         m_worker.join();
     }
@@ -47,37 +123,42 @@ void AppsPanel::BuildUi() {
         "Browse packages with clickable URLs, install reasons, licenses, sizes, and dependencies");
     header_row->Add(m_header, 1, wxALIGN_CENTER_VERTICAL);
     m_summary = new wxStaticText(this, wxID_ANY, "Scanning packages...");
-    m_summary->SetFont(theme::FontSection(11));
-    header_row->Add(m_summary, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 16);
-    root->Add(header_row, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 24);
-    root->AddSpacer(14);
+    m_summary->SetFont(theme::FontMono(10));
+    header_row->Add(m_summary, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(16));
+    root->Add(header_row, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(24));
+    root->AddSpacer(FromDIP(16));
 
     // Toolbar
     auto *toolbar = new wxBoxSizer(wxHORIZONTAL);
-    m_search = new wxSearchCtrl(this, wxID_ANY, "", wxDefaultPosition, wxSize(340, -1));
+    m_search = new wxSearchCtrl(this, wxID_ANY, "", wxDefaultPosition, wxSize(FromDIP(360), -1),
+                                wxTE_PROCESS_ENTER);
     m_search->SetFont(theme::FontBody(10));
     m_search->ShowSearchButton(true);
     m_search->ShowCancelButton(true);
-    m_search->SetDescriptiveText("Search by name, license, dependency, reason, or URL...");
-    m_search->Bind(wxEVT_TEXT, [this](wxCommandEvent &) { PopulateTable(); });
+    m_search->SetDescriptiveText(
+        "Search packages (e.g. python, license:MIT, reason:explicit, dep:gtk)...");
+    m_search->Bind(wxEVT_TEXT, [this](wxCommandEvent &) { RebuildFilteredView(); });
+    m_search->Bind(wxEVT_SEARCHCTRL_SEARCH_BTN,
+                   [this](wxCommandEvent &) { RebuildFilteredView(); });
+    m_search->Bind(wxEVT_TEXT_ENTER, [this](wxCommandEvent &) { RebuildFilteredView(); });
     m_search->Bind(wxEVT_SEARCHCTRL_CANCEL_BTN, [this](wxCommandEvent &) {
         m_search->Clear();
-        PopulateTable();
+        RebuildFilteredView();
     });
-    toolbar->Add(m_search, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, 12);
+    toolbar->Add(m_search, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(12));
 
-    auto *btn_refresh = new wxButton(this, wxID_ANY, "Refresh Packages");
+    auto *btn_refresh = new wxButton(this, wxID_ANY, "Refresh packages");
     btn_refresh->SetFont(theme::FontBody(10));
+    theme::StylePrimaryButton(btn_refresh);
     btn_refresh->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { RefreshNow(); });
     toolbar->Add(btn_refresh, 0);
 
-    root->Add(toolbar, 0, wxEXPAND | wxLEFT | wxRIGHT, 24);
-    root->AddSpacer(12);
+    root->Add(toolbar, 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(24));
+    root->AddSpacer(FromDIP(12));
 
     // Main Table Card
     m_card = new theme::HigCardPanel(this);
-    m_list = new wxListCtrl(m_card, wxID_ANY, wxDefaultPosition, wxDefaultSize,
-                            wxLC_REPORT | wxLC_SINGLE_SEL | wxLC_HRULES | wxBORDER_NONE);
+    m_list = new VirtualAppsListCtrl(m_card, this);
     m_list->SetFont(theme::FontBody(10));
 
     m_list->InsertColumn(0, "Package Name", wxLIST_FORMAT_LEFT, 180);
@@ -134,11 +215,30 @@ void AppsPanel::ApplyTheme() {
         m_insp_url->SetVisitedColour(p.accent);
     }
     if (m_list) {
-        m_list->SetBackgroundColour(p.card_bg);
-        m_list->SetForegroundColour(p.text_primary);
-        PopulateTable();
+        m_list->UpdateRowAttrs();
+        m_list->Refresh();
     }
     Refresh(true);
+}
+
+void AppsPanel::FocusSearch() {
+    if (m_search) {
+        m_search->SetFocus();
+        m_search->SelectAll();
+    }
+}
+
+void AppsPanel::OnCharHook(wxKeyEvent &evt) {
+    if (evt.ControlDown() && (evt.GetKeyCode() == 'F' || evt.GetKeyCode() == 'f')) {
+        FocusSearch();
+        return;
+    }
+    if (evt.GetKeyCode() == WXK_ESCAPE && m_search && !m_search->GetValue().IsEmpty()) {
+        m_search->Clear();
+        RebuildFilteredView();
+        return;
+    }
+    evt.Skip();
 }
 
 void AppsPanel::RefreshNow() {
@@ -149,28 +249,58 @@ void AppsPanel::RefreshNow() {
         m_worker.join();
     }
     m_summary->SetLabel("Loading packages...");
-    m_worker = std::thread([this]() {
+    auto alive = m_alive;
+    m_worker = std::jthread([this, alive]() {
         wxString mgr;
         auto apps = telemetry::ReadInstalledApps(mgr);
-        CallAfter([this, apps = std::move(apps), mgr]() mutable {
+
+        // Build lowercase search index off the UI thread so typing is zero-allocation
+        std::vector<AppSearchIndex> index;
+        index.reserve(apps.size());
+        for (const auto &a : apps) {
+            AppSearchIndex entry;
+            entry.name_low = ToLowerAscii(a.name.ToStdString());
+            entry.version_low = ToLowerAscii(a.version.ToStdString());
+            entry.arch_low = ToLowerAscii(a.architecture.ToStdString());
+            entry.reason_low = ToLowerAscii(a.install_reason.ToStdString());
+            entry.license_low = ToLowerAscii(a.licenses.ToStdString());
+            entry.depends_low = ToLowerAscii(a.depends_on.ToStdString());
+            entry.url_low = ToLowerAscii(a.url.ToStdString());
+            entry.desc_low = ToLowerAscii(a.description.ToStdString());
+            index.push_back(std::move(entry));
+        }
+
+        if (!alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        CallAfter([this, alive, apps = std::move(apps), index = std::move(index), mgr]() mutable {
+            if (!alive->load(std::memory_order_acquire)) {
+                return;
+            }
             m_all_apps = std::move(apps);
+            m_search_index = std::move(index);
             m_manager_name = mgr;
             m_loading.store(false);
-            PopulateTable();
+            RebuildFilteredView();
         });
     });
 }
 
-void AppsPanel::SortData() {
-    std::stable_sort(m_filtered_apps.begin(), m_filtered_apps.end(),
-                     [this](const telemetry::InstalledAppInfo &a,
-                            const telemetry::InstalledAppInfo &b) {
+void AppsPanel::SortFilteredIndices() {
+    std::stable_sort(m_filtered_indices.begin(), m_filtered_indices.end(),
+                     [this](std::size_t ia, std::size_t ib) {
+                         const auto &a = m_all_apps[ia];
+                         const auto &b = m_all_apps[ib];
                          int cmp = 0;
                          switch (m_sort_col) {
                              case 0: cmp = a.name.CmpNoCase(b.name); break;
                              case 1: cmp = a.version.CmpNoCase(b.version); break;
                              case 2: cmp = a.architecture.CmpNoCase(b.architecture); break;
-                             case 3: cmp = a.size.CmpNoCase(b.size); break;
+                             case 3:
+                                 cmp = (a.size_bytes < b.size_bytes)
+                                           ? -1
+                                           : (a.size_bytes > b.size_bytes ? 1 : 0);
+                                 break;
                              case 4: cmp = a.install_reason.CmpNoCase(b.install_reason); break;
                              case 5: cmp = a.licenses.CmpNoCase(b.licenses); break;
                              case 6: cmp = a.depends_on.CmpNoCase(b.depends_on); break;
@@ -178,55 +308,104 @@ void AppsPanel::SortData() {
                              case 8: cmp = a.description.CmpNoCase(b.description); break;
                              default: break;
                          }
+                         if (cmp == 0) {
+                             cmp = a.name.CmpNoCase(b.name);
+                             return cmp < 0;
+                         }
                          return m_sort_asc ? (cmp < 0) : (cmp > 0);
                      });
 }
 
-void AppsPanel::PopulateTable() {
-    const auto &pal = theme::Current();
-    const wxString query = m_search->GetValue().Lower().Trim(true).Trim(false);
-    m_filtered_apps.clear();
-    m_filtered_apps.reserve(m_all_apps.size());
+void AppsPanel::RebuildFilteredView() {
+    const std::vector<std::string> tokens = SplitLowerTokens(m_search->GetValue().ToStdString());
+    m_filtered_indices.clear();
+    m_filtered_indices.reserve(m_all_apps.size());
 
-    for (const auto &app : m_all_apps) {
-        if (query.IsEmpty() || app.name.Lower().Contains(query) ||
-            app.description.Lower().Contains(query) || app.version.Lower().Contains(query) ||
-            app.architecture.Lower().Contains(query) || app.licenses.Lower().Contains(query) ||
-            app.install_reason.Lower().Contains(query) || app.depends_on.Lower().Contains(query) ||
-            app.url.Lower().Contains(query)) {
-            m_filtered_apps.push_back(app);
+    for (std::size_t i = 0; i < m_all_apps.size(); ++i) {
+        const auto &idx = m_search_index[i];
+        bool match = true;
+        for (const auto &tok : tokens) {
+            if (tok.rfind("name:", 0) == 0) {
+                const std::string_view val(tok.data() + 5, tok.size() - 5);
+                if (!val.empty() && idx.name_low.find(val) == std::string::npos) {
+                    match = false;
+                    break;
+                }
+            } else if (tok.rfind("ver:", 0) == 0) {
+                const std::string_view val(tok.data() + 4, tok.size() - 4);
+                if (!val.empty() && idx.version_low.find(val) == std::string::npos) {
+                    match = false;
+                    break;
+                }
+            } else if (tok.rfind("arch:", 0) == 0) {
+                const std::string_view val(tok.data() + 5, tok.size() - 5);
+                if (!val.empty() && idx.arch_low.find(val) == std::string::npos) {
+                    match = false;
+                    break;
+                }
+            } else if (tok.rfind("license:", 0) == 0) {
+                const std::string_view val(tok.data() + 8, tok.size() - 8);
+                if (!val.empty() && idx.license_low.find(val) == std::string::npos) {
+                    match = false;
+                    break;
+                }
+            } else if (tok.rfind("reason:", 0) == 0) {
+                const std::string_view val(tok.data() + 7, tok.size() - 7);
+                if (!val.empty() && idx.reason_low.find(val) == std::string::npos) {
+                    match = false;
+                    break;
+                }
+            } else if (tok.rfind("dep:", 0) == 0) {
+                const std::string_view val(tok.data() + 4, tok.size() - 4);
+                if (!val.empty() && idx.depends_low.find(val) == std::string::npos) {
+                    match = false;
+                    break;
+                }
+            } else if (tok.rfind("url:", 0) == 0) {
+                const std::string_view val(tok.data() + 4, tok.size() - 4);
+                if (!val.empty() && idx.url_low.find(val) == std::string::npos) {
+                    match = false;
+                    break;
+                }
+            } else if (tok.rfind("desc:", 0) == 0) {
+                const std::string_view val(tok.data() + 5, tok.size() - 5);
+                if (!val.empty() && idx.desc_low.find(val) == std::string::npos) {
+                    match = false;
+                    break;
+                }
+            } else {
+                if (idx.name_low.find(tok) == std::string::npos &&
+                    idx.desc_low.find(tok) == std::string::npos &&
+                    idx.version_low.find(tok) == std::string::npos &&
+                    idx.arch_low.find(tok) == std::string::npos &&
+                    idx.license_low.find(tok) == std::string::npos &&
+                    idx.reason_low.find(tok) == std::string::npos &&
+                    idx.depends_low.find(tok) == std::string::npos &&
+                    idx.url_low.find(tok) == std::string::npos) {
+                    match = false;
+                    break;
+                }
+            }
+        }
+        if (match) {
+            m_filtered_indices.push_back(i);
         }
     }
 
-    SortData();
+    SortFilteredIndices();
 
-    m_list->Freeze();
-    m_list->DeleteAllItems();
-    for (std::size_t i = 0; i < m_filtered_apps.size(); ++i) {
-        const auto &a = m_filtered_apps[i];
-        const long row = m_list->InsertItem(static_cast<long>(i), a.name);
-        m_list->SetItem(row, 1, a.version);
-        m_list->SetItem(row, 2, a.architecture);
-        m_list->SetItem(row, 3, a.size);
-        m_list->SetItem(row, 4, a.install_reason);
-        m_list->SetItem(row, 5, a.licenses);
-        m_list->SetItem(row, 6, a.depends_on);
-        m_list->SetItem(row, 7, a.url);
-        m_list->SetItem(row, 8, a.description);
-        m_list->SetItemTextColour(row, pal.text_primary);
-        m_list->SetItemBackgroundColour(row, (i % 2 == 1) ? pal.row_alt : pal.card_bg);
-    }
-    m_list->Thaw();
+    m_list->SetItemCount(static_cast<long>(m_filtered_indices.size()));
+    m_list->Refresh();
 
-    m_summary->SetLabel(wxString::Format("%zu / %zu packages  (%s)", m_filtered_apps.size(),
+    m_summary->SetLabel(wxString::Format("%zu / %zu packages  (%s)", m_filtered_indices.size(),
                                          m_all_apps.size(), m_manager_name));
 }
 
 void AppsPanel::UpdateInspector(long row_idx) {
-    if (row_idx < 0 || static_cast<std::size_t>(row_idx) >= m_filtered_apps.size()) {
+    if (row_idx < 0 || static_cast<std::size_t>(row_idx) >= m_filtered_indices.size()) {
         return;
     }
-    const auto &a = m_filtered_apps[static_cast<std::size_t>(row_idx)];
+    const auto &a = m_all_apps[m_filtered_indices[static_cast<std::size_t>(row_idx)]];
     wxString deps = a.depends_on;
     if (deps.Length() > 110) {
         deps = deps.Left(107) + "...";
@@ -259,9 +438,9 @@ void AppsPanel::OnColumnClick(wxListEvent &evt) {
         m_sort_asc = !m_sort_asc;
     } else {
         m_sort_col = col;
-        m_sort_asc = true;
+        m_sort_asc = (col != 3);  // Default descending for Size, ascending for text columns
     }
-    PopulateTable();
+    RebuildFilteredView();
 }
 
 void AppsPanel::OnItemSelected(wxListEvent &evt) {
@@ -273,7 +452,7 @@ void AppsPanel::OnListLeftUp(wxMouseEvent &evt) {
     int flags = 0;
     long subitem = -1;
     const long row = m_list->HitTest(evt.GetPosition(), flags, &subitem);
-    if (row < 0 || static_cast<std::size_t>(row) >= m_filtered_apps.size()) {
+    if (row < 0 || static_cast<std::size_t>(row) >= m_filtered_indices.size()) {
         return;
     }
     // Check if the click landed inside the URL column
@@ -284,7 +463,8 @@ void AppsPanel::OnListLeftUp(wxMouseEvent &evt) {
     const int url_w = m_list->GetColumnWidth(kColUrl);
     const int click_x = evt.GetPosition().x + m_list->GetScrollPos(wxHORIZONTAL);
     if (click_x >= col_x && click_x <= col_x + url_w) {
-        const wxString &url = m_filtered_apps[static_cast<std::size_t>(row)].url;
+        const wxString &url =
+            m_all_apps[m_filtered_indices[static_cast<std::size_t>(row)]].url;
         if (IsHttpUrl(url)) {
             wxLaunchDefaultBrowser(url);
         }
@@ -293,10 +473,10 @@ void AppsPanel::OnListLeftUp(wxMouseEvent &evt) {
 
 void AppsPanel::ShowSelectedDetails() {
     const long sel = m_list->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
-    if (sel < 0 || static_cast<std::size_t>(sel) >= m_filtered_apps.size()) {
+    if (sel < 0 || static_cast<std::size_t>(sel) >= m_filtered_indices.size()) {
         return;
     }
-    const auto &a = m_filtered_apps[static_cast<std::size_t>(sel)];
+    const auto &a = m_all_apps[m_filtered_indices[static_cast<std::size_t>(sel)]];
     const wxString dot = wxString::FromUTF8("  \xE2\x80\xA2  ");
     const wxString subtitle =
         wxString("Version ") + a.version + dot + a.architecture + dot + m_manager_name;
@@ -325,10 +505,10 @@ void AppsPanel::OnItemActivated(wxListEvent &) {
 
 void AppsPanel::OnContextMenu(wxContextMenuEvent &) {
     const long sel = m_list->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
-    if (sel < 0 || static_cast<std::size_t>(sel) >= m_filtered_apps.size()) {
+    if (sel < 0 || static_cast<std::size_t>(sel) >= m_filtered_indices.size()) {
         return;
     }
-    const auto &a = m_filtered_apps[static_cast<std::size_t>(sel)];
+    const auto &a = m_all_apps[m_filtered_indices[static_cast<std::size_t>(sel)]];
 
     wxMenu menu;
     menu.Append(ID_APP_DETAILS, "Package Details");

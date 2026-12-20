@@ -127,7 +127,7 @@ void MiscPanel::BuildUi() {
         cfg.m_title = "Drive Space: Used vs. Free (%)";
         cfg.m_theme_preset = theme::Current().chart_preset;
         cfg.m_show_grid = true;
-        cfg.m_show_legend = true;
+        cfg.m_show_legend = false;  // Rendered by ResponsiveChartView with exact text metrics
         cfg.m_x_axis_title = "Capacity (%)";
         chartplus::kernel::BarGraphOptions opts;
         opts.m_stack_mode = chartplus::kernel::CategoricalStackMode::STACKED;
@@ -136,12 +136,12 @@ void MiscPanel::BuildUi() {
         opts.m_show_value_labels = true;
         m_storage_chart = std::make_shared<chartplus::kernel::ChartBarGraph>(cfg, opts);
     }
-    m_storage_ctrl = new wxChartPlusCtrl(storage_card, wxID_ANY, wxDefaultPosition,
-                                         wxSize(280, 220), wxCP_DEFAULT_STYLE);
-    m_storage_ctrl->SetMinSize(wxSize(220, 200));
+    m_storage_ctrl = new ResponsiveChartView(storage_card, wxID_ANY, wxDefaultPosition,
+                                             wxSize(280, 230), 1.45, 11.0, 22.0);
+    m_storage_ctrl->SetMinSize(wxSize(220, 210));
     m_storage_ctrl->SetChart(m_storage_chart);
     m_storage_detail = new wxStaticText(storage_card, wxID_ANY, "Scanning block devices...");
-    m_storage_detail->SetFont(theme::FontBody(10));
+    m_storage_detail->SetFont(theme::FontBody(11));
     storage_card->Body()->Add(m_storage_ctrl, 1, wxEXPAND | wxBOTTOM, 10);
     storage_card->Body()->Add(m_storage_detail, 0, wxEXPAND);
     row2->Add(storage_card, 1, wxEXPAND);
@@ -198,7 +198,7 @@ void MiscPanel::ApplyTheme() {
     if (m_mobo_detail) m_mobo_detail->SetForegroundColour(p.text_primary);
     if (m_cpugpu_detail) m_cpugpu_detail->SetForegroundColour(p.text_secondary);
 
-    auto update_chart_theme = [&](auto &chart, wxChartPlusCtrl *ctrl) {
+    auto update_chart_theme = [&](auto &chart, auto *ctrl) {
         if (!chart || !ctrl) return;
         auto cfg = chart->GetConfig();
         cfg.m_theme_preset = p.chart_preset;
@@ -208,7 +208,9 @@ void MiscPanel::ApplyTheme() {
     update_chart_theme(m_net_chart, m_net_ctrl);
     update_chart_theme(m_storage_chart, m_storage_ctrl);
     update_chart_theme(m_cores_chart, m_cores_ctrl);
-    LoadStaticHardware();
+    if (!m_cached_drives.empty()) {
+        RebuildStorageChart();
+    }
 
     Refresh(true);
 }
@@ -239,54 +241,8 @@ void MiscPanel::LoadStaticHardware() {
     m_display_detail->SetLabel(disp_txt);
 
     // Storage
-    const auto drives = telemetry::ReadStorageDevices();
-    m_storage_chart->ClearAll();
-    std::vector<std::string> cats;
-    std::vector<double> used_vals;
-    std::vector<double> free_vals;
-    wxString storage_txt;
-    for (const auto &d : drives) {
-        const double used_p = std::clamp(d.used_pct, 0.0, 100.0);
-        const double free_p = std::max(0.0, 100.0 - used_p);
-        cats.push_back(d.name + " (" + utils::FormatBytes(d.total_bytes).ToStdString() + ")");
-        used_vals.push_back(used_p);
-        free_vals.push_back(free_p);
-        storage_txt << wxString::FromUTF8(d.dev_path) << "  (" << wxString::FromUTF8(d.device_type)
-                    << " / " << wxString::FromUTF8(d.transport) << ")  -  "
-                    << wxString::FromUTF8(d.model) << "\n"
-                    << "    Total: " << utils::FormatBytes(d.total_bytes)
-                    << "  |  Used: " << utils::FormatBytes(d.used_bytes)
-                    << wxString::Format(" (%.1f%%)", used_p)
-                    << "  |  Free: " << utils::FormatBytes(d.free_bytes);
-        if (!d.mount_points.empty()) {
-            storage_txt << "  |  Mounts: ";
-            for (std::size_t i = 0; i < d.mount_points.size(); ++i) {
-                if (i > 0) storage_txt << ", ";
-                storage_txt << wxString::FromUTF8(d.mount_points[i]);
-            }
-        }
-        storage_txt << "\n";
-    }
-    if (cats.empty()) {
-        cats.push_back("root");
-        used_vals.push_back(0.0);
-        free_vals.push_back(100.0);
-        storage_txt = "No physical block devices reported.";
-    }
-    m_storage_chart->SetCategories(cats);
-    chartplus::kernel::CategoricalSeriesSpec used_spec;
-    used_spec.m_name = "Used %";
-    used_spec.m_custom_color = theme::kChartStorage;
-    used_spec.m_values = std::move(used_vals);
-    (void)m_storage_chart->AddSeries(std::move(used_spec));
-
-    chartplus::kernel::CategoricalSeriesSpec free_spec;
-    free_spec.m_name = "Free %";
-    free_spec.m_custom_color = theme::Current().chart_track;
-    free_spec.m_values = std::move(free_vals);
-    (void)m_storage_chart->AddSeries(std::move(free_spec));
-    m_storage_ctrl->RefreshChart();
-    m_storage_detail->SetLabel(storage_txt);
+    m_cached_drives = telemetry::ReadStorageDevices();
+    RebuildStorageChart();
 
     // Audio
     const auto audio = telemetry::ReadAudioDevices();
@@ -332,6 +288,58 @@ void MiscPanel::LoadStaticHardware() {
            << "Driver: " << wxString::FromUTF8(gpu.driver)
            << "   |   VRAM: " << wxString::FromUTF8(gpu.vram);
     m_cpugpu_detail->SetLabel(cg_txt);
+}
+
+void MiscPanel::RebuildStorageChart() {
+    m_storage_chart->ClearAll();
+    std::vector<std::string> cats;
+    std::vector<double> used_vals;
+    std::vector<double> free_vals;
+    wxString storage_txt;
+    for (const auto &d : m_cached_drives) {
+        const double used_p = std::clamp(d.used_pct, 0.0, 100.0);
+        const double free_p = std::max(0.0, 100.0 - used_p);
+        cats.push_back(d.name + " (" + utils::FormatBytes(d.total_bytes).ToStdString() + ")");
+        used_vals.push_back(used_p);
+        free_vals.push_back(free_p);
+        storage_txt << wxString::FromUTF8(d.dev_path) << "  (" << wxString::FromUTF8(d.device_type)
+                    << " / " << wxString::FromUTF8(d.transport) << ")  -  "
+                    << wxString::FromUTF8(d.model) << "\n"
+                    << "    Total: " << utils::FormatBytes(d.total_bytes)
+                    << "  |  Used: " << utils::FormatBytes(d.used_bytes)
+                    << wxString::Format(" (%.1f%%)", used_p)
+                    << "  |  Free: " << utils::FormatBytes(d.free_bytes);
+        if (!d.mount_points.empty()) {
+            storage_txt << "  |  Mounts: ";
+            for (std::size_t i = 0; i < d.mount_points.size(); ++i) {
+                if (i > 0) storage_txt << ", ";
+                storage_txt << wxString::FromUTF8(d.mount_points[i]);
+            }
+        }
+        storage_txt << "\n";
+    }
+    if (cats.empty()) {
+        cats.push_back("root");
+        used_vals.push_back(0.0);
+        free_vals.push_back(100.0);
+        storage_txt = "No physical block devices reported.";
+    }
+    m_storage_chart->SetCategories(cats);
+    chartplus::kernel::CategoricalSeriesSpec used_spec;
+    used_spec.m_name = "Used %";
+    used_spec.m_custom_color = theme::kChartStorage;
+    used_spec.m_values = std::move(used_vals);
+    (void)m_storage_chart->AddSeries(std::move(used_spec));
+
+    chartplus::kernel::CategoricalSeriesSpec free_spec;
+    free_spec.m_name = "Free %";
+    free_spec.m_custom_color = theme::Current().chart_track;
+    free_spec.m_values = std::move(free_vals);
+    (void)m_storage_chart->AddSeries(std::move(free_spec));
+    m_storage_ctrl->SetLegendItems(
+        {{"Used %", theme::kChartStorage}, {"Free %", theme::Current().chart_track}});
+    m_storage_ctrl->RefreshChart();
+    m_storage_detail->SetLabel(storage_txt);
 }
 
 void MiscPanel::UpdateLiveMetrics() {
